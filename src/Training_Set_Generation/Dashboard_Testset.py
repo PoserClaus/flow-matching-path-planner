@@ -57,8 +57,8 @@ def plot_example(ax, data: dict, pair: int):
     scene = Scene.from_dict(data["scenes"][data["scene_id"][i0]])
     start = data["start"][i0].astype(float)
     scene.start, scene.goal = start, data["goal"][i0].astype(float)
-    sols = [Solution(vehicle_to_world(data["traj"][i], start), float(data["length"][i]), float(data["weight"][i]))
-            for i in idx]
+    sols = [Solution(vehicle_to_world(data["traj"][i][data["mask"][i]], start), float(data["length"][i]),
+                     float(data["weight"][i])) for i in idx]
     plot_scene(ax, scene, solutions=sols, robot_radius=data["meta"]["car"]["radius"],
                title=f"Szene {data['scene_id'][i0]} · {len(idx)} Wege")
 

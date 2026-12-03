@@ -107,9 +107,9 @@ def plot_scene(
         ranges = lidar.observe(scene, state, np.random.default_rng(0)).astype(float)
         pts = lidar.beam_endpoints(ranges, pose)
         origin = lidar.mount_pose(pose)[:2]
-        for p in pts:
+        hits = ranges < lidar.cfg.max_range - 1e-6     # kein Echo (inf/max_range) nicht zeichnen
+        for p in pts[hits]:
             ax.plot([origin[0], p[0]], [origin[1], p[1]], color=COLOR_LIDAR, lw=0.3, alpha=0.35, zorder=1)
-        hits = ranges < lidar.cfg.max_range - 1e-6
         ax.scatter(pts[hits, 0], pts[hits, 1], s=3, color=COLOR_LIDAR, zorder=3)
 
     # Wege des Solvers

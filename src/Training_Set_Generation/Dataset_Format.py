@@ -1,21 +1,37 @@
 """
 Dataset_Format.py — Speicherformat des Trainingsdatensatzes (.npz, nur numpy).
 
-Ein Sample = ein Weg des Solvers für ein Start/Ziel-Paar in einer Szene.
-Hat ein Paar mehrere Wege, entstehen mehrere Samples mit gleicher Beobachtung
-(multimodal), ihre Gewichte summieren sich pro Paar zu 1.
+Ein Sample = ein Weg des Experten von einer Pose zum Ziel in einer Szene.
+Hat eine Pose mehrere Wege (z. B. verschiedene Fahrerprofile), entstehen mehrere
+Samples mit gleicher Beobachtung (multimodal), ihre Gewichte summieren sich pro
+Pose (pair_id) zu 1.
 
 Arrays (M = Anzahl Samples, N = Punkte pro Trajektorie):
-    obs/<sensor>   [M, ...]   Sensormessung an der Startpose, z. B. obs/lidar [M, 360]
-    goal_rel       [M, 3]     Ziel im Fahrzeugframe des Starts (x, y, yaw)
-    traj           [M, N, 2]  Weg im Fahrzeugframe des Starts, gleichmäßig nach Bogenlänge,
-                              traj[:, 0] = (0, 0), traj[:, -1] = Ziel
+    obs/<sensor>   [M, ...]   Sensormessung an der Pose, z. B. obs/lidar [M, 360]
+    goal_rel       [M, 3]     Ziel im Fahrzeugframe der Pose (x, y, yaw)
+    v0             [M]        Geschwindigkeit an der Pose in m/s (Eingabe fürs Netz). 0 = steht: alle Wege
+                              erlaubt. > 0: nur Wege, die aus dieser Fahrt heraus fahrbar sind (kein Umdrehen)
+    omega0         [M]        Drehrate an der Pose in rad/s (Eingabe fürs Netz)
+    traj           [M, N, 2]  Weg im Fahrzeugframe der Pose, traj[:, 0] = (0, 0).
+                              horizon "full":  N Punkte gleichmäßig bis zum Ziel
+                              horizon "local": fester Punktabstand (meta["trajectory"]["spacing"]),
+                                               gekürzt an Sichtgrenze / Ziel / Horizont,
+                                               dahinter mit dem letzten gültigen Punkt aufgefüllt
+    mask           [M, N]     True = Punkt gehört zum Weg. Im Loss nur diese Punkte werten.
+                              Bei "full" immer True.
+    traj_length    [M]        Länge des gültigen (gekürzten) Teils in m
+    end_reason     [M]        Warum der Weg endet: 0 = Horizont, 1 = Ziel, 2 = Sichtgrenze
     weight         [M]        Gewicht des Wegs innerhalb seines Paars (Summe pro Paar = 1)
-    length         [M]        Weglänge in m
-    start          [M, 3]     Startpose im Weltframe (zum Plotten / Zurückrechnen)
+    length         [M]        Länge des ganzen Expertenwegs bis zum Ziel in m
     goal           [M, 3]     Zielpose im Weltframe
+    start          [M, 3]     (Name historisch) Pose, an der gemessen und geplant wurde
     scene_id       [M]        Index in scenes
-    pair_id        [M]        Laufende Nummer des Start/Ziel-Paars (global)
+    pair_id        [M]        Laufende Nummer der Pose (Pose + Ziel, global). Gewichte summieren pro pair_id zu 1
+    episode_id     [M]        Laufende Nummer der Fahrt (ein Start, ein Ziel, mehrere Posen beim Rollout)
+    step           [M]        Schritt innerhalb der Fahrt (0 = Start)
+    perturbed      [M]        True = seitlich versetzte / verdrehte Pose (nicht Teil der Fahrt)
+    profile        [M]        Fahrerprofil des Wegs (Index in meta["profiles"]), -1 ohne Profile
+    profiles       [M]        Bitmaske aller Profile, die diesen Weg fahren (Bit k = meta["profiles"][k])
 
 Zusätzlich (als JSON-Text):
     scenes         Liste von Scene.to_dict()  -> Scene.from_dict()
@@ -23,6 +39,8 @@ Zusätzlich (als JSON-Text):
                    Beschreibung von Szenengenerator, Solver, Sensoren, Version
 
 Wichtig fürs Training: Train/Val nach scene_id trennen, nicht nach Sample.
+Ältere Datensätze haben manche Felder nicht (Version 1: mask/traj_length/end_reason,
+Version 2: episode_id/step/perturbed/profile/profiles, Version 3: v0/omega0); load_dataset ergänzt sie.
 """
 
 from __future__ import annotations
@@ -33,7 +51,7 @@ import os
 
 import numpy as np
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 4   # 2: mask, traj_length, end_reason; 3: episode_id, step, perturbed, profile(s); 4: v0, omega0
 
 
 def save_dataset(path: str, arrays: dict[str, np.ndarray], scenes: list[dict], meta: dict) -> None:
@@ -52,6 +70,20 @@ def load_dataset(path: str) -> dict:
         data = {k: f[k] for k in f.files}
     data["scenes"] = json.loads(str(data["scenes"]))
     data["meta"] = json.loads(str(data["meta"]))
+    if "mask" not in data:                                   # Version 1: ganze Wege
+        data["mask"] = np.ones(data["traj"].shape[:2], dtype=bool)
+        data["traj_length"] = data["length"].copy()
+        data["end_reason"] = np.ones(len(data["length"]), dtype=np.int8)
+    if "episode_id" not in data:                             # Version 2: ein Paar pro Fahrt, ohne Profile
+        m = len(data["length"])
+        data["episode_id"] = data["pair_id"].copy()
+        data["step"] = np.zeros(m, dtype=np.int16)
+        data["perturbed"] = np.zeros(m, dtype=bool)
+        data["profile"] = np.full(m, -1, dtype=np.int8)
+        data["profiles"] = np.zeros(m, dtype=np.int32)
+    if "v0" not in data:                                     # Version 3: Fahrzeug steht an jeder Pose
+        data["v0"] = np.zeros(len(data["length"]), dtype=np.float32)
+        data["omega0"] = np.zeros(len(data["length"]), dtype=np.float32)
     return data
 
 

@@ -3,13 +3,32 @@ Generate_Testset.py — Trainingsdatensatz erzeugen.
 
 Ablauf pro Szene:
     1. Szene würfeln (Szenengenerator aus der Config)
-    2. pairs_per_scene Start/Ziel-Paare zufällig in der Szene verteilen
-    3. Pro Paar: Solver sucht mehrere verschiedene Wege (gewichtet nach Länge)
-    4. Pro Paar: Sensoren messen an der Startpose (Fahrzeug steht)
-    5. Pro Weg ein Sample: (Sensordaten, Ziel relativ, ganzer Weg relativ, Gewicht)
+    2. pairs.per_scene Fahrten: zufälliger Start (zufällige Ausrichtung) und Ziel
+    3. Pro Pose der Fahrt ein "Paar" (Pose + Ziel):
+       a) Experte plant von der Pose zum Ziel
+            trajectory.expert_sees = "scene": kennt die ganze Szene
+                                     "scan":  kennt nur, was der Scan an der Pose zeigt
+                                              (Scenes/Observed_Scene.py)
+            profiles (optional): ein Weg pro Fahrerprofil (z. B. knapp an Boxen vorbei,
+                                 vorsichtig, mittig). Gleiche Wege werden zusammengelegt,
+                                 Gewicht = Anteil der Profile, die ihn fahren.
+            ohne profiles:       mehrere Wege per Strafkosten, gewichtet nach Länge
+       b) trajectory.horizon = "full":  ganzer Weg, n_points Punkte gleichmäßig verteilt
+                               "local": Weg an Sichtgrenze / Ziel / (n_points-1)*spacing
+                                        gekürzt, fester Punktabstand, Maske für den Rest
+                                        (Trajectory_Horizon.py)
+       c) Sensoren messen an der Pose (Fahrzeug steht)
+       d) Pro Weg ein Sample: (Sensordaten, Ziel relativ, Weg relativ, Maske, Gewicht)
+    4. rollout.enabled: Das Fahrzeug fährt rollout.step Meter auf dem Weg des
+       Fahrerprofils dieser Fahrt (höchstens bis zur Sichtgrenze), richtet sich in
+       Fahrtrichtung aus und plant neu, bis das Ziel erreicht ist. So entstehen
+       Samples aus Lagen, in denen der Roboter im Betrieb wirklich steht: unterwegs,
+       mitten im Ausweichen, kurz vor dem Ziel.
+       Mit Wahrscheinlichkeit rollout.perturb_prob gibt es zusätzlich ein Sample
+       von einer seitlich versetzten und verdrehten Pose (lernt zurückzufinden).
+       Die Fahrt selbst geht von der unversetzten Pose weiter.
 
-Bewusst einfach: ganze Wege statt Ausschnitten, keine Fahrbarkeitsprüfung.
-Das Format steht in Dataset_Format.py.
+Keine Fahrbarkeitsprüfung. Das Format steht in Dataset_Format.py.
 
 Aufruf (aus dem Ordner Training_Set_Generation):
     python Generate_Testset.py                                   # configs/default.json
@@ -27,17 +46,76 @@ import copy
 import json
 import os
 import time
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from Car_Model import CarConfig, VehicleState, world_to_vehicle, wrap_angle
+from Car_Model import CarConfig, VehicleState, vehicle_to_world, world_to_vehicle, wrap_angle
 from Dataset_Format import save_dataset
 from Scenes import SCENES
+from Scenes.Observed_Scene import ObservedScene
 from Sensors import SENSORS
 from Solvers import SOLVERS
 from Solvers.Base_Solver import resample_polyline
+from Trajectory_Horizon import END_GOAL, cut_and_sample, merge_similar, points_at, visibility_cut
+from Trajectory_Profile import ProfileConfig, drive_along, start_feasible, state_at
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Defaults für config["trajectory"]; ältere Configs ohne diese Felder erzeugen ganze Wege wie bisher
+TRAJECTORY_DEFAULTS = {
+    "n_points": 32,
+    "horizon": "full",            # "full" | "local"
+    "spacing": 0.1,               # m, Punktabstand bei "local"
+    "expert_sees": "scene",       # "scene" | "scan"
+    "cut_at_visibility": True,    # bei "local": an der Sichtgrenze abschneiden
+    "merge_distance": 0.2,        # m, gekürzte Wege, die so nah beieinander liegen, werden eins
+    "min_length": 0.3,            # m, kürzere gültige Stücke werden verworfen
+}
+
+# Defaults für config["rollout"]; ohne diesen Eintrag nur ein Paar pro Fahrt (der Start)
+ROLLOUT_DEFAULTS = {
+    "enabled": False,
+    "step": 0.4,                  # m, so weit fährt das Fahrzeug bis zur nächsten Planung
+    "max_steps": 30,              # höchstens so viele Posen pro Fahrt
+    "perturb_prob": 0.0,          # Anteil der Posen mit zusätzlichem versetztem Sample
+    "perturb_lateral": 0.15,      # m, seitlicher Versatz gleichverteilt in [-x, x]
+    "perturb_yaw_deg": 30.0,      # Grad, Verdrehung gleichverteilt in [-x, x]
+    "stop_prob": 0.0,             # Anteil der Posen, an denen das Fahrzeug steht (v = 0, alle Wege erlaubt)
+    "use_speed": False,           # True: Fahrzeug hat an jeder Pose eine Geschwindigkeit (v0, omega0).
+                                  #       Fährt es, gelten nur Wege, die aus v0 heraus fahrbar sind
+                                  #       (Trajectory_Profile.start_feasible). Umdrehen = erst anhalten.
+    "max_dev": 0.1,               # m, so weit darf die in Fahrtrichtung beginnende Kurve vom Weg abweichen
+}
+
+# Defaults für config["vehicle"]: Grenzen des Fahrzeugs für Geschwindigkeitsprofil und Fahrbarkeit
+# (Felder von Trajectory_Profile.ProfileConfig)
+VEHICLE_DEFAULTS = {
+    "v_max": 0.8, "a_max": 0.5, "d_max": 0.8, "omega_max": 1.5, "a_lat_max": 0.6, "alpha_max": 2.0,
+    "smoothing": 1.0, "knot_spacing": 0.2,
+}
+V_MOVING = 0.05                   # m/s, darüber gilt das Fahrzeug als fahrend
+
+# config["profiles"]: Fahrerprofile. Jeder Eintrag überschreibt Solver-Parameter, z. B.
+#   {"name": "vorsichtig", "safety_margin": 0.2}
+#   {"name": "mittig", "clearance_weight": 2.0, "clearance_range": 0.6}
+# "weight" (optional, Default 1) = wie häufig dieses Profil vorkommt.
+PROFILE_KEYS_IGNORED = ("name", "weight")
+
+
+def trajectory_config(config: dict) -> dict:
+    tc = {**TRAJECTORY_DEFAULTS, **config.get("trajectory", {})}
+    if tc["horizon"] not in ("full", "local") or tc["expert_sees"] not in ("scene", "scan"):
+        raise ValueError(f"Ungültige trajectory-Config: {tc}")
+    return tc
+
+
+def rollout_config(config: dict) -> dict:
+    return {**ROLLOUT_DEFAULTS, **config.get("rollout", {})}
+
+
+def vehicle_config(config: dict) -> ProfileConfig:
+    return ProfileConfig(**{**VEHICLE_DEFAULTS, **config.get("vehicle", {})})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -53,6 +131,61 @@ def build(config: dict):
     if len(set(names)) != len(names):
         raise ValueError(f"Sensornamen müssen eindeutig sein: {names}")
     return car, scene_gen, solver, sensors
+
+
+@dataclass
+class Plan:
+    """Ein Weg des Experten von einer Pose zum Ziel."""
+
+    waypoints: np.ndarray     # [K, 2] Weltframe, erster Punkt = Pose, letzter = Ziel
+    length: float             # m
+    weight: float             # Anteil an allen Wegen dieser Pose, Summe = 1
+    profile: int              # Index in config["profiles"], -1 ohne Profile
+
+
+class Expert:
+    """Plant von einer Pose zum Ziel.
+
+    Ohne Profile: der Solver aus der Config, Alternativen per Strafkosten.
+    Mit Profilen: pro Profil ein Solver mit eigenen Parametern, je ein Weg
+    (oder profile["max_paths"]). Kommt ein Profil mit seinem Sicherheitsabstand
+    nicht aus der Startlage heraus, plant es mit dem Abstand, der dort noch geht.
+    """
+
+    def __init__(self, config: dict, car: CarConfig):
+        self.car = car
+        self.solver_cls = SOLVERS[config["solver"]["type"]]
+        self.base = dict(config["solver"].get("params", {}))
+        self.default_solver = self.solver_cls(car, **self.base)
+        self.profiles = list(config.get("profiles") or [])
+        w = np.array([float(p.get("weight", 1.0)) for p in self.profiles])
+        self.profile_weights = w / w.sum() if len(w) else w
+        self.names = [p.get("name", f"Profil {k}") for k, p in enumerate(self.profiles)]
+
+    def solve(self, world, start: np.ndarray, goal: np.ndarray) -> list[Plan]:
+        if not self.profiles:
+            return [Plan(s.waypoints, s.length, s.weight, -1) for s in self.default_solver.solve(world, start, goal)]
+
+        tight = float(min(world.clearance(start[:2]), world.clearance(goal[:2]))) - self.car.radius - 0.01
+        plans: list[Plan] = []
+        for k, prof in enumerate(self.profiles):
+            params = {**self.base, "max_paths": 1,
+                      **{a: b for a, b in prof.items() if a not in PROFILE_KEYS_IGNORED}}
+            margin = float(params.get("safety_margin", 0.05))
+            for m in dict.fromkeys([margin, min(margin, max(tight, 0.0))]):   # erst normal, dann enger
+                sols = self.solver_cls(self.car, **{**params, "safety_margin": m}).solve(world, start, goal)
+                if sols:
+                    plans += [Plan(s.waypoints, s.length, self.profile_weights[k] * s.weight, k) for s in sols]
+                    break
+        if not plans:
+            return []
+        ratio = float(self.base.get("max_length_ratio", 1.5))
+        shortest = min(p.length for p in plans)
+        plans = [p for p in plans if p.length <= ratio * shortest + 1e-9]
+        total = sum(p.weight for p in plans)
+        for p in plans:
+            p.weight /= total
+        return plans
 
 
 def sample_pair(scene, rng, min_dist: float, min_clearance: float, max_tries: int = 200):
@@ -80,6 +213,17 @@ def sample_pair(scene, rng, min_dist: float, min_clearance: float, max_tries: in
     return None
 
 
+def perturb_pose(pose: np.ndarray, scene, car: CarConfig, rc: dict, rng, tries: int = 20):
+    """Pose seitlich versetzen und verdrehen. None, wenn keine freie Lage gefunden."""
+    normal = np.array([-np.sin(pose[2]), np.cos(pose[2])])
+    for _ in range(tries):
+        p = pose[:2] + rng.uniform(-rc["perturb_lateral"], rc["perturb_lateral"]) * normal
+        if scene.clearance(p) >= car.radius + 0.05 and scene.in_bounds(p, margin=car.radius):
+            yaw = wrap_angle(pose[2] + np.deg2rad(rng.uniform(-rc["perturb_yaw_deg"], rc["perturb_yaw_deg"])))
+            return np.array([*p, yaw])
+    return None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Generierung
 # ─────────────────────────────────────────────────────────────────────────────
@@ -90,17 +234,134 @@ def new_dataset_path() -> str:
 
 def generate(config: dict, verbose: bool = True, on_scene=None):
     """on_scene(i, n): optional, wird nach jeder Szene aufgerufen (Fortschrittsanzeige der App)."""
-    car, scene_gen, solver, sensors = build(config)
+    car, scene_gen, _, sensors = build(config)
+    expert = Expert(config, car)
     rng = np.random.default_rng(config["seed"])
     pairs_cfg = config["pairs"]
-    n_points = config["trajectory"]["n_points"]
+    tc = trajectory_config(config)
+    rc = rollout_config(config)
+    vcfg = vehicle_config(config)
+    n_points = tc["n_points"]
+    lidar = next((s for s in sensors if s.name == "lidar"), None)
+    needs_scan = tc["expert_sees"] == "scan" or (tc["horizon"] == "local" and tc["cut_at_visibility"])
+    if needs_scan and lidar is None:
+        raise ValueError("expert_sees='scan' bzw. cut_at_visibility braucht einen LiDAR in config['sensors']")
 
-    samples = {k: [] for k in ("goal_rel", "traj", "weight", "length", "start", "goal", "scene_id", "pair_id")}
+    keys = ("goal_rel", "traj", "mask", "traj_length", "end_reason", "weight", "length", "start", "goal",
+            "scene_id", "pair_id", "episode_id", "step", "perturbed", "profile", "profiles", "v0", "omega0")
+    samples = {k: [] for k in keys}
     obs = {s.name: [] for s in sensors}
+    stats = {"merged": 0, "too_short": 0, "failed": 0, "pairs": 0, "infeasible_paths": 0, "forced_stops": 0,
+             "continued_on_alternative": 0, "slowed_down": 0}
     scenes = []
-    pair_id = 0
-    n_pairs_failed = 0
+    episode_id = 0
+    n_stuck = 0
     t0 = time.time()
+
+    @dataclass
+    class Candidate:
+        """Ein Weg, der als Sample gespeichert wurde (zum Weiterfahren im Rollout)."""
+        points: np.ndarray      # gültige Punkte im Fahrzeugframe der Pose
+        length: float           # Länge des ganzen Wegs bis zum Ziel
+        profile: int
+        weight: float
+
+    def add_pair(scene, scene_id, pose, goal, step, perturbed, v0=0.0, w0=0.0):
+        """Experte plant von pose zum Ziel, Samples anhängen.
+        Rückgabe: Liste der gespeicherten Wege (Candidate); ("blocked", v_ok) wenn das Fahrzeug fährt und
+        kein Weg aus v0 heraus fahrbar ist (v_ok = Geschwindigkeit, bei der einer ginge, 0 = erst anhalten);
+        None wenn es keinen Weg gibt."""
+        observed = ObservedScene.from_lidar(scene, lidar, pose) if needs_scan else None
+        world = observed if tc["expert_sees"] == "scan" else scene
+        plans = expert.solve(world, pose, goal)
+        if not plans:
+            stats["failed"] += 1
+            return None
+        moving = v0 > V_MOVING
+
+        def prepare(plans):
+            """Wege kürzen/abtasten; zu kurze und (beim Fahren) nicht fahrbare verwerfen."""
+            trajs, masks, cut_lengths, reasons = [], [], [], []
+            for pl in plans:
+                if tc["horizon"] == "full":
+                    trajs.append(resample_polyline(pl.waypoints, n=n_points))
+                    masks.append(np.ones(n_points, dtype=bool))
+                    cut_lengths.append(pl.length)
+                    reasons.append(END_GOAL)
+                else:
+                    s_vis = visibility_cut(pl.waypoints, observed, car.radius) if tc["cut_at_visibility"] else None
+                    pts, mask, s_cut, reason = cut_and_sample(pl.waypoints, n_points, tc["spacing"], s_vis)
+                    trajs.append(pts); masks.append(mask); cut_lengths.append(s_cut); reasons.append(reason)
+            keep = [k for k in range(len(plans)) if cut_lengths[k] >= min(tc["min_length"], plans[k].length)]
+            n_short = len(plans) - len(keep)
+            n_bad, v_ok = 0, 0.0
+            if moving:          # nur Wege, die aus v0 heraus fahrbar sind (kein Richtungssprung, kein Umdrehen)
+                checks = {k: start_feasible(world_to_vehicle(trajs[k][masks[k]], pose), vcfg, v0, rc["max_dev"])
+                          for k in keep}
+                ok = [k for k in keep if checks[k][0]]
+                v_ok = max((c[2] for c in checks.values()), default=0.0)
+                n_bad, keep = len(keep) - len(ok), ok
+            return trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok
+
+        trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok = prepare(plans)
+        stats["too_short"] += n_short
+        stats["infeasible_paths"] += n_bad
+        if moving and not keep:
+            # Kein Profilweg setzt die Fahrt fort (die kürzesten Wege liegen jetzt z. B. auf der anderen
+            # Seite einer Kiste). Dann Alternativen suchen: weiterfahren, wenn es einen fahrbaren Weg
+            # gibt, der höchstens max_length_ratio länger ist. Sonst anhalten.
+            alt = [Plan(s.waypoints, s.length, s.weight, -1) for s in expert.default_solver.solve(world, pose, goal)]
+            res = prepare(alt)
+            if not res[4]:
+                return ("blocked", max(v_ok, res[7]))      # höchste Geschwindigkeit, bei der ein Weg ginge
+            plans, (trajs, masks, cut_lengths, reasons, keep, _, _, _) = alt, res
+            stats["continued_on_alternative"] += 1
+        if not keep:
+            stats["failed"] += 1
+            return None
+
+        # gleiche (gekürzte) Wege zusammenlegen, Gewichte addieren
+        kept, weights, groups = merge_similar([trajs[k] for k in keep], [masks[k] for k in keep],
+                                              [plans[k].weight for k in keep], tc["merge_distance"])
+        stats["merged"] += len(keep) - len(kept)
+
+        # Sensoren an der Pose
+        state = VehicleState.standing(pose)
+        measurements = {}
+        for s in sensors:
+            s.reset(rng)
+            measurements[s.name] = s.observe(scene, state, rng)
+
+        goal_rel = np.array([*world_to_vehicle(goal[:2], pose), wrap_angle(goal[2] - pose[2])])
+        out = []
+        for i, w, members in zip(kept, weights, groups):
+            k = keep[i]
+            pl = plans[k]
+            rel = world_to_vehicle(trajs[k], pose)
+            samples["traj"].append(rel)
+            samples["mask"].append(masks[k])
+            samples["traj_length"].append(cut_lengths[k])
+            samples["end_reason"].append(reasons[k])
+            samples["goal_rel"].append(goal_rel)
+            samples["weight"].append(w)
+            samples["length"].append(pl.length)
+            samples["start"].append(pose)
+            samples["goal"].append(goal)
+            samples["scene_id"].append(scene_id)
+            samples["pair_id"].append(stats["pairs"])
+            samples["episode_id"].append(episode_id)
+            samples["step"].append(step)
+            samples["perturbed"].append(perturbed)
+            samples["profile"].append(pl.profile)
+            samples["profiles"].append(sum(1 << plans[keep[j]].profile for j in members
+                                           if plans[keep[j]].profile >= 0))
+            samples["v0"].append(v0)
+            samples["omega0"].append(w0)
+            for name, z in measurements.items():
+                obs[name].append(z)
+            out.append(Candidate(rel[masks[k]], pl.length, pl.profile, w))
+        stats["pairs"] += 1
+        return out
 
     for i in range(config["n_scenes"]):
         scene = scene_gen.sample(rng)
@@ -109,57 +370,105 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             continue
         scene_id = len(scenes)
         scenes.append(scene.to_dict())
-        n_samples_scene = 0
+        n_before = len(samples["weight"])
 
         for _ in range(pairs_cfg["per_scene"]):
             pair = sample_pair(scene, rng, pairs_cfg["min_dist"], pairs_cfg["min_clearance"])
             if pair is None:
-                n_pairs_failed += 1
+                stats["failed"] += 1
                 continue
-            start, goal = pair
-            solutions = solver.solve(scene, start, goal)
-            if not solutions:
-                n_pairs_failed += 1
-                continue
+            pose, goal = pair
+            driver = int(rng.choice(len(expert.profiles), p=expert.profile_weights)) if expert.profiles else -1
+            v0 = w0 = 0.0                                    # Start: Fahrzeug steht
+            last = None                                      # (Pose, Fahrkurve, s) der letzten Fahrt
 
-            # Sensoren an der Startpose (Fahrzeug steht)
-            state = VehicleState.standing(start)
-            measurements = {}
-            for s in sensors:
-                s.reset(rng)
-                measurements[s.name] = s.observe(scene, state, rng)
+            for step in range(rc["max_steps"] if rc["enabled"] else 1):
+                res = add_pair(scene, scene_id, pose, goal, step, False, v0, w0)
+                if isinstance(res, tuple):
+                    # Kein Weg aus v0 heraus: auf dem bisherigen Weg bremsen. Geht ein Weg bei kleinerer
+                    # Geschwindigkeit, nur so weit; sonst bis zum Stillstand (dann ist alles erlaubt)
+                    if last is None:
+                        break
+                    prev_pose, curve, s_now = last
+                    v_ok = res[1] - 0.05
+                    targets = ([v_ok] if v_ok > V_MOVING else []) + [0.0]
+                    for v_t in targets:
+                        x, y, th, v_c, w_c = state_at(curve, s_now + (v0 ** 2 - v_t ** 2) / (2 * vcfg.d_max))
+                        xy = vehicle_to_world(np.array([[x, y]]), prev_pose)[0]
+                        if scene.clearance(xy) < car.radius or not scene.in_bounds(xy, margin=car.radius):
+                            res = None
+                            break
+                        pose = np.array([*xy, wrap_angle(prev_pose[2] + th)])
+                        w_t = w_c / v_c * v_t if v_c > 1e-6 else 0.0     # omega = kappa * v
+                        stats["slowed_down" if v_t > 0 else "forced_stops"] += 1
+                        res = add_pair(scene, scene_id, pose, goal, step, False, v_t, w_t if v_t > 0 else 0.0)
+                        if not isinstance(res, tuple):
+                            v0, w0 = v_t, (w_t if v_t > 0 else 0.0)
+                            break
+                if res is None or isinstance(res, tuple):
+                    break
+                cands = res
 
-            goal_rel = np.array([*world_to_vehicle(goal[:2], start), wrap_angle(goal[2] - start[2])])
-            for sol in solutions:
-                traj_world = resample_polyline(sol.waypoints, n=n_points)
-                samples["traj"].append(world_to_vehicle(traj_world, start))
-                samples["goal_rel"].append(goal_rel)
-                samples["weight"].append(sol.weight)
-                samples["length"].append(sol.length)
-                samples["start"].append(start)
-                samples["goal"].append(goal)
-                samples["scene_id"].append(scene_id)
-                samples["pair_id"].append(pair_id)
-                for name, z in measurements.items():
-                    obs[name].append(z)
-                n_samples_scene += 1
-            pair_id += 1
+                if rc["enabled"] and rc["perturb_prob"] > 0 and rng.random() < rc["perturb_prob"]:
+                    p2 = perturb_pose(pose, scene, car, rc, rng)
+                    if p2 is not None:
+                        add_pair(scene, scene_id, p2, goal, step, True, v0, w0)
+                if not rc["enabled"]:
+                    break
+
+                # Ein Stück auf dem Weg des Fahrers weiterfahren (geglättet, mit Geschwindigkeitsprofil)
+                drive = next((c for c in cands if c.profile == driver), max(cands, key=lambda c: c.weight))
+                if drive.length <= rc["step"] + 1e-9:
+                    break                                    # Ziel erreicht
+                valid_len = float(np.linalg.norm(np.diff(drive.points, axis=0), axis=1).sum())
+                advance = min(rc["step"], valid_len)
+                if advance < 0.1:
+                    n_stuck += 1                             # Sichtgrenze direkt vor dem Fahrzeug
+                    break
+                if rc["use_speed"]:
+                    (x, y, th, v, w), curve = drive_along(drive.points, vcfg, v0, advance, v0 > V_MOVING)
+                else:
+                    here, ahead = points_at(drive.points, np.array([advance, advance + 0.1]))
+                    (x, y), th, v, w, curve = here, float(np.arctan2(*(ahead - here)[::-1])), 0.0, 0.0, None
+                new_xy = vehicle_to_world(np.array([[x, y]]), pose)[0]
+                if scene.clearance(new_xy) < car.radius:     # geglättete Kurve streift ein Hindernis
+                    n_stuck += 1
+                    break
+                last = (pose, curve, advance)
+                pose = np.array([*new_xy, wrap_angle(pose[2] + th)])
+                v0, w0 = (v, w) if rc["use_speed"] else (0.0, 0.0)
+                if rc["stop_prob"] > 0 and rng.random() < rc["stop_prob"]:
+                    v0 = w0 = 0.0                            # Fahrzeug hält hier an
+            else:
+                if rc["enabled"]:
+                    n_stuck += 1                             # max_steps erreicht
+            episode_id += 1
 
         if verbose:
             print(f"  Szene {i + 1}/{config['n_scenes']}: {len(scene.boxes)} Boxen, "
-                  f"{n_samples_scene} Samples  ({time.time() - t0:.0f} s)")
+                  f"{len(samples['weight']) - n_before} Samples  ({time.time() - t0:.0f} s)")
         if on_scene is not None:
             on_scene(i + 1, config["n_scenes"])
 
     arrays = {
         "goal_rel": np.array(samples["goal_rel"], dtype=np.float32).reshape(-1, 3),
         "traj": np.array(samples["traj"], dtype=np.float32).reshape(-1, n_points, 2),
+        "mask": np.array(samples["mask"], dtype=bool).reshape(-1, n_points),
+        "traj_length": np.array(samples["traj_length"], dtype=np.float32),
+        "end_reason": np.array(samples["end_reason"], dtype=np.int8),
         "weight": np.array(samples["weight"], dtype=np.float32),
         "length": np.array(samples["length"], dtype=np.float32),
         "start": np.array(samples["start"], dtype=np.float32).reshape(-1, 3),
         "goal": np.array(samples["goal"], dtype=np.float32).reshape(-1, 3),
         "scene_id": np.array(samples["scene_id"], dtype=np.int32),
         "pair_id": np.array(samples["pair_id"], dtype=np.int32),
+        "episode_id": np.array(samples["episode_id"], dtype=np.int32),
+        "step": np.array(samples["step"], dtype=np.int16),
+        "perturbed": np.array(samples["perturbed"], dtype=bool),
+        "profile": np.array(samples["profile"], dtype=np.int8),
+        "profiles": np.array(samples["profiles"], dtype=np.int32),
+        "v0": np.array(samples["v0"], dtype=np.float32),
+        "omega0": np.array(samples["omega0"], dtype=np.float32),
     }
     for s in sensors:
         arrays[f"obs/{s.name}"] = np.array(obs[s.name], dtype=s.spec().dtype).reshape(-1, *s.spec().shape)
@@ -168,10 +477,22 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         "config": config,
         "car": car.__dict__,
         "scene_generator": scene_gen.describe(),
-        "solver": solver.describe(),
+        "solver": expert.default_solver.describe(),
+        "profiles": expert.names,
         "sensors": [s.describe() for s in sensors],
-        "n_pairs": pair_id,
-        "n_pairs_failed": n_pairs_failed,
+        "trajectory": tc,
+        "rollout": rc,
+        "vehicle": asdict(vcfg),
+        "n_episodes": episode_id,
+        "n_episodes_stuck": n_stuck,
+        "n_pairs": stats["pairs"],
+        "n_pairs_failed": stats["failed"],
+        "n_paths_merged": stats["merged"],
+        "n_paths_too_short": stats["too_short"],
+        "n_paths_infeasible": stats["infeasible_paths"],
+        "n_forced_stops": stats["forced_stops"],
+        "n_continued_on_alternative": stats["continued_on_alternative"],
+        "n_slowed_down": stats["slowed_down"],
     }
     return arrays, scenes, meta
 
@@ -205,6 +526,7 @@ if __name__ == "__main__":
 
     n = len(arrays["weight"])
     print(f"\nGespeichert: {out}")
-    print(f"  {len(scenes)} Szenen, {meta['n_pairs']} Paare ({meta['n_pairs_failed']} ohne Lösung), {n} Samples")
+    print(f"  {len(scenes)} Szenen, {meta['n_episodes']} Fahrten ({meta['n_episodes_stuck']} abgebrochen), "
+          f"{meta['n_pairs']} Posen ({meta['n_pairs_failed']} ohne Lösung), {n} Samples")
     for k, v in arrays.items():
         print(f"  {k:12s} {str(v.shape):16s} {v.dtype}")

@@ -12,3 +12,9 @@ __pycache__/
 
 # Generated datasets
 src/Training_Set_Generation/Test_Sets/*.npz
+src/Training_Set_Generation/Test_Sets/*_fahrbarkeit.json
+src/Training_Set_Generation/Test_Sets/Profile/
+src/Training_Set_Generation/Test_Sets/Fahrbarkeit/
+
+# Robot lidar recordings (from NobbisCode/Flowmatching_Implementation)
+/data/

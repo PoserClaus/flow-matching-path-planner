@@ -30,8 +30,8 @@ class RandomBoxesRandomStartConfig(SceneConfig):
 
     # Boxen
     n_boxes: tuple = (2, 6)                 # min/max Anzahl (beide inklusive)
-    box_length: tuple = (0.3, 1.0)          # min/max Länge
-    box_width: tuple = (0.3, 1.0)           # min/max Breite
+    box_length: tuple = (0.55, 0.65)        # min/max Länge. Labor: Euro-Boxen 60 x 40 cm (SLAM-Karte in data/)
+    box_width: tuple = (0.35, 0.45)         # min/max Breite
     box_height: tuple = (0.3, 0.8)          # min/max Höhe
     low_box_prob: float = 0.0               # Anteil Boxen unterhalb der LiDAR-Ebene
     low_box_height: tuple = (0.05, 0.15)    # Höhe dieser niedrigen Boxen

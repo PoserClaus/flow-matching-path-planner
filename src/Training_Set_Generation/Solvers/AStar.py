@@ -12,6 +12,13 @@ Ablauf:
     4. Für den nächsten Weg die Zellen in der Nähe des gefundenen Wegs
        verteuern und erneut suchen. So weicht A* auf andere Wege aus.
        Ob ein neuer Weg verschieden genug ist, entscheidet die Basisklasse.
+
+Abstandskosten (für Fahrerprofile, clearance_weight > 0):
+    Zellen, die näher als clearance_range an der Sperrzone liegen, kosten mehr:
+        Kosten = 1 + clearance_weight * (1 - Abstand zur Sperrzone / clearance_range)
+    Der Weg hält dann Abstand, wo es wenig Umweg kostet ("fährt mittig").
+    Beim Glätten wird eine Abkürzung nur genommen, wenn sie nach diesen Kosten
+    nicht teurer ist als der Rasterweg.
 """
 
 from __future__ import annotations
@@ -35,6 +42,8 @@ class AStarConfig(SolverConfig):
     penalty_radius: float = 0.4        # m, Zellen so nah am letzten Weg werden verteuert
     penalty_weight: float = 2.0        # Zusatzkosten pro Treffer (1 = doppelt so teuer)
     max_iterations: int = 15           # höchstens so viele A*-Läufe pro Start/Ziel
+    clearance_weight: float = 0.0      # Zusatzkosten direkt an der Sperrzone (0 = aus)
+    clearance_range: float = 0.5       # m, ab diesem Abstand zur Sperrzone keine Zusatzkosten
 
 
 class AStar(BaseSolver):
@@ -55,13 +64,14 @@ class AStar(BaseSolver):
         if s is None or g is None:
             return
 
+        base_cost = self._clearance_cost(grid)
         penalty = np.zeros(grid.n_cells)
         for _ in range(self.cfg.max_iterations):
-            cells = self._astar(grid, penalty, s, g)
+            cells = self._astar(grid, base_cost + penalty, s, g)
             if cells is None:
                 return
             raw = np.vstack([start[:2], grid.centers[cells], goal[:2]])
-            path = self._shortcut(scene, raw)
+            path = self._shortcut(scene, raw, grid, base_cost if self.cfg.clearance_weight > 0 else None)
             yield path
 
             # Zellen nahe am gefundenen Weg verteuern
@@ -72,9 +82,16 @@ class AStar(BaseSolver):
                 near |= d.min(axis=1) < self.cfg.penalty_radius
             penalty[near] += self.cfg.penalty_weight
 
+    def _clearance_cost(self, grid: "_Grid") -> np.ndarray:
+        """Zusatzkosten pro Zelle für Nähe zur Sperrzone (0, wenn clearance_weight = 0)."""
+        if self.cfg.clearance_weight <= 0:
+            return np.zeros(grid.n_cells)
+        gap = grid.clearance - self.inflation                     # Abstand zur Sperrzone
+        return self.cfg.clearance_weight * np.clip(1.0 - gap / self.cfg.clearance_range, 0.0, 1.0)
+
     # ── A* ──────────────────────────────────────────────────────────────────
     def _astar(self, grid: "_Grid", penalty: np.ndarray, s: int, g: int):
-        """Kürzester Weg (mit Strafkosten) als Liste von Zellindizes, None wenn keiner existiert."""
+        """Günstigster Weg (Kosten = Länge * (1 + penalty)) als Liste von Zellindizes, None wenn keiner existiert."""
         W, H, res = grid.W, grid.H, grid.res
         free = grid.free.tolist()
         cost = (1.0 + penalty).tolist()
@@ -123,17 +140,33 @@ class AStar(BaseSolver):
         return bool(np.all(scene.clearance(pts) >= self.inflation - 1e-9)
                     and np.all(scene.in_bounds(pts, margin=self.inflation - 1e-9)))
 
-    def _shortcut(self, scene, raw: np.ndarray) -> np.ndarray:
-        """Greedy String Pulling: von jedem Punkt so weit wie möglich geradeaus."""
+    def _shortcut(self, scene, raw: np.ndarray, grid: "_Grid | None" = None,
+                  cell_cost: np.ndarray | None = None) -> np.ndarray:
+        """Greedy String Pulling: von jedem Punkt so weit wie möglich geradeaus.
+        Mit cell_cost zusätzlich nur, wenn die Gerade nicht teurer ist als der Rasterweg."""
         out = [raw[0]]
         i, n = 0, len(raw)
+        cum = None
+        if cell_cost is not None:
+            seg = np.linalg.norm(np.diff(raw, axis=0), axis=1)
+            mid = (raw[:-1] + raw[1:]) / 2
+            cum = np.concatenate([[0.0], np.cumsum(seg * (1.0 + cell_cost[grid.cell_of(mid)]))])
         while i < n - 1:
             j = i + 1
-            while j + 1 < n and self._line_of_sight(scene, raw[i], raw[j + 1]):
+            while (j + 1 < n and self._line_of_sight(scene, raw[i], raw[j + 1])
+                   and (cum is None
+                        or self._line_cost(grid, cell_cost, raw[i], raw[j + 1]) <= cum[j + 1] - cum[i] + 1e-9)):
                 j += 1
             out.append(raw[j])
             i = j
         return np.array(out)
+
+    def _line_cost(self, grid: "_Grid", cell_cost: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        """Kosten der Geraden a -> b: Länge * (1 + Zellkosten), entlang der Linie abgetastet."""
+        length = float(np.hypot(*(b - a)))
+        n = max(int(np.ceil(length / (grid.res / 2))), 1)
+        mid = a + (np.arange(n) + 0.5)[:, None] / n * (b - a)
+        return float((length / n) * (1.0 + cell_cost[grid.cell_of(mid)]).sum())
 
 
 class _Grid:
@@ -147,8 +180,15 @@ class _Grid:
         self.origin = np.array([xs[0], ys[0]])
         gx, gy = np.meshgrid(xs, ys)
         self.centers = np.stack([gx.ravel(), gy.ravel()], -1)
-        self.free = (scene.clearance(self.centers) >= inflation) & scene.in_bounds(self.centers, margin=inflation)
+        self.clearance = np.asarray(scene.clearance(self.centers), dtype=np.float64)
+        self.free = (self.clearance >= inflation) & scene.in_bounds(self.centers, margin=inflation)
         self.n_cells = len(self.centers)
+
+    def cell_of(self, points: np.ndarray) -> np.ndarray:
+        """Index der Zelle, in der jeder Punkt liegt (an den Rand geklemmt)."""
+        ix = np.clip(np.round((points[:, 0] - self.origin[0]) / self.res).astype(int), 0, self.W - 1)
+        iy = np.clip(np.round((points[:, 1] - self.origin[1]) / self.res).astype(int), 0, self.H - 1)
+        return iy * self.W + ix
 
     def edges(self):
         """Zellgrenzen in x und y ([W+1], [H+1]), z. B. für pcolormesh."""

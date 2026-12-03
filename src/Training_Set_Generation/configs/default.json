@@ -5,14 +5,31 @@
   "car": {"radius": 0.3},
 
   "scene": {
-    "type": "random_boxes_random_start",
-    "params": {"n_boxes": [2, 6], "require_blocking": false}
+    "type": "parcours",
+    "params": {"bounds": [0.0, 5.4, -2.75, 2.75], "n_structures": [2, 4], "n_boxes": [0, 3]}
   },
 
   "pairs": {
-    "per_scene": 10,
-    "min_dist": 3.0,
+    "per_scene": 5,
+    "min_dist": 2.0,
     "min_clearance": 0.4
+  },
+
+  "rollout": {
+    "enabled": true,
+    "step": 0.4,
+    "max_steps": 30,
+    "perturb_prob": 0.3,
+    "perturb_lateral": 0.15,
+    "perturb_yaw_deg": 30.0,
+    "stop_prob": 0.15,
+    "use_speed": true,
+    "max_dev": 0.1
+  },
+
+  "vehicle": {
+    "v_max": 0.8, "a_max": 0.5, "d_max": 0.8, "omega_max": 1.5, "a_lat_max": 0.6, "alpha_max": 2.0,
+    "smoothing": 1.0, "knot_spacing": 0.2
   },
 
   "solver": {
@@ -27,9 +44,24 @@
     }
   },
 
-  "sensors": [
-    {"type": "lidar", "params": {"n_beams": 360, "max_range": 8.0}}
+  "profiles": [
+    {"name": "zügig", "safety_margin": 0.05},
+    {"name": "vorsichtig", "safety_margin": 0.2},
+    {"name": "sehr vorsichtig", "safety_margin": 0.35},
+    {"name": "mittig", "safety_margin": 0.05, "clearance_weight": 2.0, "clearance_range": 0.6}
   ],
 
-  "trajectory": {"n_points": 32}
+  "sensors": [
+    {"type": "lidar", "params": {"n_beams": 1450, "max_range": 12.0, "dropouts": true}}
+  ],
+
+  "trajectory": {
+    "n_points": 21,
+    "horizon": "local",
+    "spacing": 0.1,
+    "expert_sees": "scan",
+    "cut_at_visibility": true,
+    "merge_distance": 0.2,
+    "min_length": 0.3
+  }
 }

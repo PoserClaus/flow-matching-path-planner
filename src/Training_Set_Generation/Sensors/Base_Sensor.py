@@ -6,8 +6,8 @@ liefert eine Messung als numpy-Array mit fester Shape.
 
 Messkette in observe() (entspricht der Physik eines echten Sensors):
 
-    _measure()  ->  + Rauschen  ->  Sättigung  ->  Quantisierung  ->  Shape-Check
-      ideal          analog         Messbereich       ADC
+    _measure()  ->  + Rauschen  ->  Sättigung  ->  Quantisierung  ->  Artefakte
+      ideal          analog         Messbereich       ADC         (z. B. Ausfälle)
 
 Konventionen:
     - Messungen erfolgen im SENSOR-/FAHRZEUGFRAME, nie im Weltframe.
@@ -112,10 +112,17 @@ class BaseSensor(ABC):
                 f"spec() deklariert {tuple(spec.shape)}"
             )
 
+        ideal = z
         z = self._add_noise(z, rng)
         z = self._saturate(z)
         z = self._quantize(z)
+        z = self._artifacts(z, ideal, rng)
         return z.astype(spec.dtype)
+
+    def _artifacts(self, z: np.ndarray, ideal: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Sensorspezifische Fehler, die mehr als Rauschen sind (z. B. Messausfälle).
+        ideal = rauschfreie Messung aus _measure(). Standardmäßig keine."""
+        return z
 
     def _add_noise(self, z: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         std = self._param("noise_std", z.shape)

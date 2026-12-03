@@ -238,7 +238,7 @@ def _cross(u: np.ndarray, v: np.ndarray) -> np.ndarray:
 class SceneConfig:
     """Parameter, die JEDER Szenengenerator hat. Eigene Configs erben hiervon."""
 
-    bounds: tuple = (0.0, 8.0, -3.0, 3.0)   # befahrbarer Bereich: xmin, xmax, ymin, ymax (m)
+    bounds: tuple = (0.0, 5.4, -2.75, 2.75)  # befahrbarer Bereich: xmin, xmax, ymin, ymax (m). Labor: ca. 5,4 x 5,5 m (SLAM-Karte in data/)
     walls: bool = True                      # Wände um den Arbeitsbereich (Labor)
     wall_thickness: float = 0.1             # m
     wall_height: float = 1.0                # m

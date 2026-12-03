@@ -20,6 +20,9 @@ Tasten im Viewer:
 
 Das A*-Raster zeigt, wo der Fahrzeugmittelpunkt NICHT hin darf (rot:
 Hindernis + Fahrzeugradius + Sicherheitsabstand). Abschalten mit --no-grid.
+Plant der Experte nur mit dem Scan (trajectory.expert_sees = "scan"), zeigt es
+das Raster, das der Experte tatsächlich benutzt hat. Bei gekürzten Wegen
+(trajectory.horizon = "local") ist der gesehene Freiraum hellblau hinterlegt.
 """
 
 from __future__ import annotations
@@ -33,9 +36,11 @@ from matplotlib.backends.backend_pdf import PdfPages
 from Car_Model import CarConfig, vehicle_to_world
 from Dataset_Format import load_dataset, newest_dataset
 from Scenes import Scene
+from Scenes.Observed_Scene import ObservedScene
 from Scenes.Plot_Scene import COLOR_GOAL, COLOR_START, PATH_COLORS, label_pose, plot_scene
 from Sensors import Lidar
 from Solvers import SOLVERS, Solution
+from Trajectory_Horizon import END_NAMES
 
 
 def plot_pair(ax_world, ax_vehicle, data: dict, pair: int, lidar: Lidar | None, solver=None, show=None):
@@ -50,22 +55,34 @@ def plot_pair(ax_world, ax_vehicle, data: dict, pair: int, lidar: Lidar | None, 
     colors = [PATH_COLORS[k % len(PATH_COLORS)] for k in show]   # Farbe bleibt pro Weg gleich
     idx = idx[list(show)]
 
+    # Was der Experte wusste bzw. was am Start sichtbar war
+    tc = data["meta"].get("trajectory", {})
+    observed = ObservedScene.from_lidar(scene, lidar, start) if lidar is not None and (
+        tc.get("expert_sees") == "scan" or tc.get("horizon") == "local") else None
+    expert_world = observed if observed is not None and tc.get("expert_sees") == "scan" else scene
+
     # Weltansicht
-    sols = [Solution(vehicle_to_world(data["traj"][i], start), float(data["length"][i]), float(data["weight"][i]))
-            for i in idx]
-    grid = solver.occupancy_grid(scene) if solver is not None and hasattr(solver, "occupancy_grid") else None
+    sols = [Solution(vehicle_to_world(data["traj"][i][data["mask"][i]], start), float(data["length"][i]),
+                     float(data["weight"][i])) for i in idx]
+    grid = solver.occupancy_grid(expert_world) if solver is not None and hasattr(solver, "occupancy_grid") else None
+    reasons = sorted({END_NAMES[int(data["end_reason"][i])] for i in idx})
     plot_scene(ax_world, scene, solutions=sols, grid=grid, robot_radius=data["meta"]["car"]["radius"],
-               title=f"Paar {pair} · Szene {data['scene_id'][i0]} · {n_paths} Wege", path_colors=colors)
+               title=f"Paar {pair} · Szene {data['scene_id'][i0]} · {n_paths} Wege"
+                     + (f" · Ende: {', '.join(reasons)}" if tc.get("horizon") == "local" else ""),
+               path_colors=colors)
+    if observed is not None and tc.get("horizon") == "local":
+        ax_world.fill(*observed.visible_polygon().T, color="#a6ddff", alpha=0.25, zorder=0, lw=0)
 
     # Fahrzeugansicht
     if lidar is not None and "obs/lidar" in data:
         r = data["obs/lidar"][i0].astype(float)
         hit = r < lidar.cfg.max_range - 1e-6
         a = lidar.beam_angles
+        r = np.where(hit, r, 0.0)                     # inf (kein Echo) wird nicht gezeichnet
         pts = np.stack([lidar.cfg.mount_x + r * np.cos(a), lidar.cfg.mount_y + r * np.sin(a)], -1)
         ax_vehicle.scatter(pts[hit, 0], pts[hit, 1], s=3, color="#d81b60", label="LiDAR")
     for color, i in zip(colors, idx):
-        t = data["traj"][i]
+        t = data["traj"][i][data["mask"][i]]
         ax_vehicle.plot(t[:, 0], t[:, 1], "-o", ms=2, color=color, lw=1.0 + 4.0 * data["weight"][i])
     g = data["goal_rel"][i0]
     ax_vehicle.arrow(g[0], g[1], 0.4 * np.cos(g[2]), 0.4 * np.sin(g[2]), width=0.04,
