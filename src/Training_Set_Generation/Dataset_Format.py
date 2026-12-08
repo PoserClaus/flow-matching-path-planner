@@ -87,6 +87,25 @@ def load_dataset(path: str) -> dict:
     return data
 
 
+def dataset_files(path: str) -> list[str]:
+    """Ein Datensatz ist eine .npz-Datei oder ein Ordner mit Teilen shard_XXX.npz (Generate_Testset --workers).
+    Rückgabe: die zugehörigen .npz-Dateien."""
+    if os.path.isdir(path):
+        files = sorted(glob.glob(os.path.join(path, "shard_*.npz")))
+        if not files:
+            raise FileNotFoundError(f"Keine shard_*.npz in {path}")
+        return files
+    return [path]
+
+
+def list_datasets(folder: str) -> list[str]:
+    """Alle Datensätze in folder: .npz-Dateien und Ordner mit Teilen, neueste zuerst."""
+    items = glob.glob(os.path.join(folder, "*.npz"))
+    items += [d for d in glob.glob(os.path.join(folder, "*"))
+              if os.path.isdir(d) and glob.glob(os.path.join(d, "shard_*.npz"))]
+    return sorted(items, key=os.path.basename, reverse=True)
+
+
 def newest_dataset(folder: str = "Test_Sets") -> str:
     """Pfad des zuletzt erzeugten Datensatzes in folder."""
     files = glob.glob(os.path.join(folder, "*.npz"))

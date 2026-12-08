@@ -7,6 +7,7 @@ App.py — Oberfläche für die Datensatz-Generierung.
 
 Zweite Seite "Preprocessing" (App_Preprocessing.py): Wege eines Datensatzes glätten,
 Geschwindigkeitsprofil berechnen, ansehen und speichern.
+Dritte Seite "Training" (App_Training.py): Flow-Matching-Netz konfigurieren, trainieren, Ergebnisse ansehen.
 
 Start (aus dem Ordner Training_Set_Generation, mit der venv):
     streamlit run App.py
@@ -33,6 +34,7 @@ from Scenes import SCENES
 from Scenes.Plot_Scene import PATH_COLORS
 from Solvers import SOLVERS
 from App_Preprocessing import page_preprocessing
+from App_Training import page_training
 
 st.set_page_config(page_title="Datensatz-Generator", layout="wide")  # gilt für beide Seiten
 
@@ -496,5 +498,6 @@ def page_generate():
 pages = st.navigation([
     st.Page(page_generate, title="Datensatz generieren", icon=":material/database:", default=True),
     st.Page(page_preprocessing, title="Preprocessing", icon=":material/timeline:", url_path="preprocessing"),
+    st.Page(page_training, title="Training", icon=":material/model_training:", url_path="training"),
 ], position="top")
 pages.run()

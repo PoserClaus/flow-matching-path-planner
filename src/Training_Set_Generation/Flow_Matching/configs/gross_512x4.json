@@ -1,0 +1,16 @@
+{
+  "_info": "Größenvergleich: gross_512x4",
+  "lidar_bins": 360,
+  "lidar_hidden": 256,
+  "lidar_features": 128,
+  "time_emb": 64,
+  "hidden": 512,
+  "n_layers": 4,
+  "source": "noise",
+  "source_sigma": 0.25,
+  "mirror": true,
+  "epochs": 1000,
+  "batch_size": 256,
+  "lr": 0.001,
+  "eval_every": 100
+}

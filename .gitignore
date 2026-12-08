@@ -15,6 +15,10 @@ src/Training_Set_Generation/Test_Sets/*.npz
 src/Training_Set_Generation/Test_Sets/*_fahrbarkeit.json
 src/Training_Set_Generation/Test_Sets/Profile/
 src/Training_Set_Generation/Test_Sets/Fahrbarkeit/
+src/Training_Set_Generation/Test_Sets/*/
+
+# Trainingsläufe (Modelle, Verläufe)
+src/Training_Set_Generation/Flow_Matching/Runs/
 
 # Robot lidar recordings (from NobbisCode/Flowmatching_Implementation)
 /data/

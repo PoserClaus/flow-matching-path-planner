@@ -14,6 +14,11 @@ computes a speed profile (v, ω, a over time) from the vehicle limits, shows bot
 points and saves the result to `Test_Sets/Profile/`. This is not part of the training data, it shows how the
 network output would be prepared for the controller. Code and file format: `Trajectory_Profile.py`.
 
+Third page, **Training**: trains the flow matching network (`Flow_Matching/`) on one or more datasets,
+every setting of the network and the training is shown in the sidebar. Runs are saved to
+`Flow_Matching/Runs/<time>/` (config, history, model) and can be compared and inspected afterwards
+(sampled paths on validation scenes). Command line: `python -m Flow_Matching.Train Test_Sets/<name>.npz`.
+
 Package for a drivability check (scenes + expert paths + smoothed trajectories with speed profile +
 a pre-check + a German LIESMICH.md), readable without this code:
 `python Export_Feasibility.py --profile Test_Sets/Profile/<name>.npz` → `Test_Sets/Fahrbarkeit/<name>.zip`.

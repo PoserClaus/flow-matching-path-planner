@@ -86,6 +86,7 @@ ROLLOUT_DEFAULTS = {
                                   #       Fährt es, gelten nur Wege, die aus v0 heraus fahrbar sind
                                   #       (Trajectory_Profile.start_feasible). Umdrehen = erst anhalten.
     "max_dev": 0.1,               # m, so weit darf die in Fahrtrichtung beginnende Kurve vom Weg abweichen
+    "start_v": [0.0, 0.0],        # m/s, Geschwindigkeit am Start jeder Fahrt, gleichverteilt (nur mit use_speed)
 }
 
 # Defaults für config["vehicle"]: Grenzen des Fahrzeugs für Geschwindigkeitsprofil und Fahrbarkeit
@@ -372,14 +373,21 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         scenes.append(scene.to_dict())
         n_before = len(samples["weight"])
 
-        for _ in range(pairs_cfg["per_scene"]):
-            pair = sample_pair(scene, rng, pairs_cfg["min_dist"], pairs_cfg["min_clearance"])
+        from_scene = bool(pairs_cfg.get("from_scene", False))   # Start und Ziel gibt die Szene vor
+        for _ in range(1 if from_scene else pairs_cfg["per_scene"]):
+            if from_scene:
+                pair = (np.asarray(scene.start, float), np.asarray(scene.goal, float))
+            else:
+                pair = sample_pair(scene, rng, pairs_cfg["min_dist"], pairs_cfg["min_clearance"])
             if pair is None:
                 stats["failed"] += 1
                 continue
             pose, goal = pair
             driver = int(rng.choice(len(expert.profiles), p=expert.profile_weights)) if expert.profiles else -1
-            v0 = w0 = 0.0                                    # Start: Fahrzeug steht
+            # Start: Fahrzeug steht, oder fährt mit zufälliger Geschwindigkeit geradeaus (rollout.start_v)
+            v0 = w0 = 0.0
+            if rc["use_speed"] and rc["start_v"][1] > 0:     # (sonst kein Zufallswert: alte Configs bleiben gleich)
+                v0 = float(rng.uniform(*rc["start_v"]))
             last = None                                      # (Pose, Fahrkurve, s) der letzten Fahrt
 
             for step in range(rc["max_steps"] if rc["enabled"] else 1):
@@ -387,13 +395,18 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                 if isinstance(res, tuple):
                     # Kein Weg aus v0 heraus: auf dem bisherigen Weg bremsen. Geht ein Weg bei kleinerer
                     # Geschwindigkeit, nur so weit; sonst bis zum Stillstand (dann ist alles erlaubt)
-                    if last is None:
-                        break
-                    prev_pose, curve, s_now = last
                     v_ok = res[1] - 0.05
                     targets = ([v_ok] if v_ok > V_MOVING else []) + [0.0]
+                    if last is None:                         # gleich die erste Pose: geradeaus bremsen
+                        prev_pose = pose
+                    else:
+                        prev_pose, curve, s_now = last
                     for v_t in targets:
-                        x, y, th, v_c, w_c = state_at(curve, s_now + (v0 ** 2 - v_t ** 2) / (2 * vcfg.d_max))
+                        ds = (v0 ** 2 - v_t ** 2) / (2 * vcfg.d_max)
+                        if last is None:
+                            x, y, th, v_c, w_c = ds, 0.0, 0.0, 1.0, 0.0
+                        else:
+                            x, y, th, v_c, w_c = state_at(curve, s_now + ds)
                         xy = vehicle_to_world(np.array([[x, y]]), prev_pose)[0]
                         if scene.clearance(xy) < car.radius or not scene.in_bounds(xy, margin=car.radius):
                             res = None
@@ -497,6 +510,63 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     return arrays, scenes, meta
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Große Datensätze: in Teilen, parallel
+# ─────────────────────────────────────────────────────────────────────────────
+def _generate_shard(job: tuple) -> dict:
+    """Ein Teil in einem eigenen Prozess erzeugen und sofort speichern (nichts Großes zurückgeben)."""
+    config, path, config_file = job
+    arrays, scenes, meta = generate(config, verbose=False)
+    meta["config_file"] = config_file
+    meta["created"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save_dataset(path, arrays, scenes, meta)
+    keys = ("n_episodes", "n_episodes_stuck", "n_pairs", "n_pairs_failed")
+    return {"path": path, "samples": int(len(arrays["weight"])), "scenes": len(scenes),
+            **{k: int(meta[k]) for k in keys}}
+
+
+def generate_sharded(config: dict, out_dir: str, scenes_per_shard: int = 25, workers: int = 4,
+                     config_file: str = "", on_shard=None) -> dict:
+    """config["n_scenes"] Szenen in Teilen zu scenes_per_shard, verteilt auf workers Prozesse.
+    Jeder Teil ist ein normaler Datensatz out_dir/shard_XXX.npz mit eigenem Seed (aus config["seed"]
+    abgeleitet, also reproduzierbar). on_shard(fertig, gesamt, info) nach jedem Teil."""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    # numpy/BLAS in den Arbeitsprozessen nur einen Thread: sonst bremsen sich die Prozesse gegenseitig
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"
+    os.makedirs(out_dir, exist_ok=True)
+    n_total = int(config["n_scenes"])
+    n_shards = -(-n_total // scenes_per_shard)
+    seeds = np.random.SeedSequence(int(config["seed"])).generate_state(n_shards)
+    jobs = []
+    for k in range(n_shards):
+        c = copy.deepcopy(config)
+        c["n_scenes"] = min(scenes_per_shard, n_total - k * scenes_per_shard)
+        c["seed"] = int(seeds[k])
+        jobs.append((c, os.path.join(out_dir, f"shard_{k:03d}.npz"), config_file))
+    info = {"config": config, "config_file": config_file, "n_shards": n_shards,
+            "scenes_per_shard": scenes_per_shard, "workers": workers, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    with open(os.path.join(out_dir, "info.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2, ensure_ascii=False)
+
+    results = []
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_generate_shard, j) for j in jobs]
+        for fut in as_completed(futures):
+            results.append(fut.result())
+            if on_shard is not None:
+                on_shard(len(results), n_shards, results[-1])
+
+    totals = {k: sum(r[k] for r in results) for k in ("samples", "scenes", "n_episodes", "n_episodes_stuck",
+                                                     "n_pairs", "n_pairs_failed")}
+    info.update({"finished": time.strftime("%Y-%m-%d %H:%M:%S"), "totals": totals,
+                 "shards": sorted(results, key=lambda r: r["path"])})
+    with open(os.path.join(out_dir, "info.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2, ensure_ascii=False)
+    return totals
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Trainingsdatensatz erzeugen.")
     parser.add_argument("--config", default=os.path.join(HERE, "configs", "default.json"))
@@ -504,6 +574,10 @@ if __name__ == "__main__":
     parser.add_argument("--n-scenes", type=int, default=None, help="Anzahl Szenen überschreiben")
     parser.add_argument("--seed", type=int, default=None, help="Seed überschreiben")
     parser.add_argument("--overwrite", action="store_true", help="Vorhandene Ausgabedatei ersetzen")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="> 0: in Teilen parallel erzeugen; Ergebnis ist ein Ordner Test_Sets/<Zeit>/ mit "
+                             "shard_XXX.npz (fürs Training wie ein Datensatz)")
+    parser.add_argument("--scenes-per-shard", type=int, default=25)
     args = parser.parse_args()
 
     with open(args.config, encoding="utf-8") as f:
@@ -513,6 +587,26 @@ if __name__ == "__main__":
         config["n_scenes"] = args.n_scenes
     if args.seed is not None:
         config["seed"] = args.seed
+    if args.workers > 0:
+        out_dir = args.out or os.path.splitext(new_dataset_path())[0]
+        if os.path.exists(out_dir) and os.listdir(out_dir) and not args.overwrite:
+            raise SystemExit(f"{out_dir} existiert schon und ist nicht leer.")
+        t0 = time.time()
+        print(f"Config: {args.config}\n{config['n_scenes']} Szenen in Teilen zu {args.scenes_per_shard}, "
+              f"{args.workers} Prozesse -> {out_dir}", flush=True)
+
+        def show(done, total, r):
+            el = time.time() - t0
+            print(f"  Teil {done}/{total} fertig ({r['samples']} Samples)  {el / 60:.1f} min, "
+                  f"noch ca. {el / done * (total - done) / 60:.1f} min", flush=True)
+
+        tot = generate_sharded(config, out_dir, args.scenes_per_shard, args.workers,
+                               os.path.basename(args.config), show)
+        print(f"\nGespeichert: {out_dir}\n  {tot['scenes']} Szenen, {tot['n_episodes']} Fahrten "
+              f"({tot['n_episodes_stuck']} abgebrochen), {tot['n_pairs']} Posen, {tot['samples']} Samples, "
+              f"{(time.time() - t0) / 60:.1f} min")
+        raise SystemExit(0)
+
     out = args.out or new_dataset_path()
     if os.path.exists(out) and not args.overwrite:
         raise SystemExit(f"{out} existiert schon. --overwrite anhängen, um die Datei zu ersetzen.")
