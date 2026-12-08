@@ -57,7 +57,7 @@ from Scenes.Observed_Scene import ObservedScene
 from Sensors import SENSORS
 from Solvers import SOLVERS
 from Solvers.Base_Solver import resample_polyline
-from Trajectory_Horizon import END_GOAL, cut_and_sample, merge_similar, points_at, visibility_cut
+from Trajectory_Horizon import END_GOAL, END_STOP, cut_and_sample, merge_similar, points_at, visibility_cut
 from Trajectory_Profile import ProfileConfig, drive_along, start_feasible, state_at
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -87,6 +87,15 @@ ROLLOUT_DEFAULTS = {
                                   #       (Trajectory_Profile.start_feasible). Umdrehen = erst anhalten.
     "max_dev": 0.1,               # m, so weit darf die in Fahrtrichtung beginnende Kurve vom Weg abweichen
     "start_v": [0.0, 0.0],        # m/s, Geschwindigkeit am Start jeder Fahrt, gleichverteilt (nur mit use_speed)
+    # Experte mit Gedächtnis (alle aus = Verhalten wie bisher):
+    "memory": False,              # True: Trefferpunkte aller Scans der Fahrt bleiben Hindernisse (nur expert_sees=scan)
+    "commit_ratio": 0.0,          # > 0: an der bisherigen Route festhalten, solange sie frei ist und keine neue
+                                  #      Route kürzer als commit_ratio * Restlänge ist (z. B. 0.8). 0 = aus
+    "stop_label": False,          # True: findet der Experte keinen Weg, wird "stehen bleiben" gespeichert
+                                  #       (alle Punkte (0, 0), end_reason = Stopp) und die Fahrt endet
+    "stall_window": 0,            # > 0: Pendelfilter. Wird in den letzten stall_window Schritten mindestens
+    "stall_max": 3,               #      stall_max-mal der Restweg nicht kürzer, endet die Fahrt und die Posen
+                                  #      dieser Schritte werden verworfen
 }
 
 # Defaults für config["vehicle"]: Grenzen des Fahrzeugs für Geschwindigkeitsprofil und Fahrbarkeit
@@ -253,7 +262,8 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     samples = {k: [] for k in keys}
     obs = {s.name: [] for s in sensors}
     stats = {"merged": 0, "too_short": 0, "failed": 0, "pairs": 0, "infeasible_paths": 0, "forced_stops": 0,
-             "continued_on_alternative": 0, "slowed_down": 0}
+             "continued_on_alternative": 0, "slowed_down": 0,
+             "committed": 0, "stops": 0, "stalled": 0, "stalled_dropped": 0}
     scenes = []
     episode_id = 0
     n_stuck = 0
@@ -266,19 +276,63 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         length: float           # Länge des ganzen Wegs bis zum Ziel
         profile: int
         weight: float
+        route: np.ndarray       # ganzer geplanter Weg im Weltframe (für commit_ratio)
 
-    def add_pair(scene, scene_id, pose, goal, step, perturbed, v0=0.0, w0=0.0):
+    def route_remainder(route: np.ndarray, pose: np.ndarray) -> np.ndarray:
+        """Rest der bisherigen Route ab dem Punkt, der der Pose am nächsten liegt (Pose vorangestellt)."""
+        fine = resample_polyline(route, spacing=0.05)
+        k = int(np.argmin(np.linalg.norm(fine - pose[:2], axis=1)))
+        return np.vstack([pose[:2], fine[k + 1:]]) if k + 1 < len(fine) else np.vstack([pose[:2], fine[-1:]])
+
+    def store_stop(scene, scene_id, pose, goal, step, perturbed):
+        """Kein Weg: "stehen bleiben" speichern (alle Punkte auf (0, 0), nur der erste gilt)."""
+        state = VehicleState.standing(pose)
+        for s in sensors:
+            s.reset(rng)
+            obs[s.name].append(s.observe(scene, state, rng))
+        mask = np.zeros(n_points, dtype=bool); mask[0] = True
+        for key, val in (("traj", np.zeros((n_points, 2))), ("mask", mask), ("traj_length", 0.0),
+                         ("end_reason", END_STOP), ("goal_rel", np.array([*world_to_vehicle(goal[:2], pose),
+                                                                           wrap_angle(goal[2] - pose[2])])),
+                         ("weight", 1.0), ("length", 0.0), ("start", pose), ("goal", goal), ("scene_id", scene_id),
+                         ("pair_id", stats["pairs"]), ("episode_id", episode_id), ("step", step),
+                         ("perturbed", perturbed), ("profile", -1), ("profiles", 0), ("v0", 0.0), ("omega0", 0.0)):
+            samples[key].append(val)
+        stats["pairs"] += 1
+        stats["stops"] += 1
+
+    def add_pair(scene, scene_id, pose, goal, step, perturbed, v0=0.0, w0=0.0, mem=None, prev=None):
         """Experte plant von pose zum Ziel, Samples anhängen.
+        mem:  Gedächtnis der Fahrt {"points": ...} (rollout.memory) oder None
+        prev: (Route im Weltframe, Profil) der bisherigen Fahrt (rollout.commit_ratio) oder None
         Rückgabe: Liste der gespeicherten Wege (Candidate); ("blocked", v_ok) wenn das Fahrzeug fährt und
         kein Weg aus v0 heraus fahrbar ist (v_ok = Geschwindigkeit, bei der einer ginge, 0 = erst anhalten);
+        "stop" wenn es keinen Weg gibt und rollout.stop_label "stehen bleiben" gespeichert hat;
         None wenn es keinen Weg gibt."""
         observed = ObservedScene.from_lidar(scene, lidar, pose) if needs_scan else None
+        if mem is not None and observed is not None:
+            seen = observed.remember(mem["points"])
+            if not perturbed:                       # nur tatsächlich angefahrene Posen erweitern das Gedächtnis
+                mem["points"] = seen
         world = observed if tc["expert_sees"] == "scan" else scene
         plans = expert.solve(world, pose, goal)
+        if prev is not None and rc["commit_ratio"] > 0:
+            rest = route_remainder(prev[0], pose)
+            rest_len = float(np.linalg.norm(np.diff(rest, axis=0), axis=1).sum())
+            fine = resample_polyline(rest, spacing=0.05) if len(rest) > 1 else rest
+            free = (np.min(world.clearance(fine)) >= car.radius + 0.03) and bool(np.all(world.in_bounds(fine, car.radius)))
+            if free and rest_len > 0.1 and (not plans or min(p.length for p in plans) >= rc["commit_ratio"] * rest_len):
+                plans = [Plan(rest, rest_len, 1.0, prev[1])]
+                stats["committed"] += 1
+        moving = v0 > V_MOVING
         if not plans:
+            if moving and rc["stop_label"]:
+                return ("blocked", 0.0)                  # erst anhalten, dann "stehen bleiben"
+            if rc["stop_label"]:
+                store_stop(scene, scene_id, pose, goal, step, perturbed)
+                return "stop"
             stats["failed"] += 1
             return None
-        moving = v0 > V_MOVING
 
         def prepare(plans):
             """Wege kürzen/abtasten; zu kurze und (beim Fahren) nicht fahrbare verwerfen."""
@@ -360,7 +414,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             samples["omega0"].append(w0)
             for name, z in measurements.items():
                 obs[name].append(z)
-            out.append(Candidate(rel[masks[k]], pl.length, pl.profile, w))
+            out.append(Candidate(rel[masks[k]], pl.length, pl.profile, w, pl.waypoints))
         stats["pairs"] += 1
         return out
 
@@ -389,9 +443,13 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             if rc["use_speed"] and rc["start_v"][1] > 0:     # (sonst kein Zufallswert: alte Configs bleiben gleich)
                 v0 = float(rng.uniform(*rc["start_v"]))
             last = None                                      # (Pose, Fahrkurve, s) der letzten Fahrt
+            mem = {"points": None} if rc["memory"] and needs_scan else None
+            prev = None                                      # (Route, Profil) für commit_ratio
+            hist = []                                        # pro Schritt: (Samples davor, Restweg, kein Fortschritt)
 
             for step in range(rc["max_steps"] if rc["enabled"] else 1):
-                res = add_pair(scene, scene_id, pose, goal, step, False, v0, w0)
+                n_step0 = len(samples["weight"])
+                res = add_pair(scene, scene_id, pose, goal, step, False, v0, w0, mem, prev)
                 if isinstance(res, tuple):
                     # Kein Weg aus v0 heraus: auf dem bisherigen Weg bremsen. Geht ein Weg bei kleinerer
                     # Geschwindigkeit, nur so weit; sonst bis zum Stillstand (dann ist alles erlaubt)
@@ -414,18 +472,19 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                         pose = np.array([*xy, wrap_angle(prev_pose[2] + th)])
                         w_t = w_c / v_c * v_t if v_c > 1e-6 else 0.0     # omega = kappa * v
                         stats["slowed_down" if v_t > 0 else "forced_stops"] += 1
-                        res = add_pair(scene, scene_id, pose, goal, step, False, v_t, w_t if v_t > 0 else 0.0)
+                        res = add_pair(scene, scene_id, pose, goal, step, False, v_t, w_t if v_t > 0 else 0.0,
+                                       mem, prev)
                         if not isinstance(res, tuple):
                             v0, w0 = v_t, (w_t if v_t > 0 else 0.0)
                             break
-                if res is None or isinstance(res, tuple):
-                    break
+                if res is None or isinstance(res, (tuple, str)):
+                    break                                    # kein Weg ("stop": stehen bleiben gespeichert)
                 cands = res
 
                 if rc["enabled"] and rc["perturb_prob"] > 0 and rng.random() < rc["perturb_prob"]:
                     p2 = perturb_pose(pose, scene, car, rc, rng)
                     if p2 is not None:
-                        add_pair(scene, scene_id, p2, goal, step, True, v0, w0)
+                        add_pair(scene, scene_id, p2, goal, step, True, v0, w0, mem, prev)
                 if not rc["enabled"]:
                     break
 
@@ -433,6 +492,22 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                 drive = next((c for c in cands if c.profile == driver), max(cands, key=lambda c: c.weight))
                 if drive.length <= rc["step"] + 1e-9:
                     break                                    # Ziel erreicht
+                prev = (drive.route, drive.profile)
+                if rc["stall_window"] > 0:
+                    # Pendelfilter: wird der Restweg in den letzten Schritten mehrfach nicht kürzer, endet die
+                    # Fahrt, und die Samples dieser Schritte (ab dem ersten Schritt ohne Fortschritt) fliegen raus
+                    no_prog = bool(hist) and drive.length > hist[-1][1] - 0.1
+                    hist.append((n_step0, drive.length, no_prog))
+                    win = hist[-rc["stall_window"]:]
+                    if sum(h[2] for h in win) >= rc["stall_max"]:
+                        cut = next(h[0] for h in win if h[2])
+                        stats["stalled"] += 1
+                        stats["stalled_dropped"] += len(samples["weight"]) - cut
+                        for key in samples:
+                            del samples[key][cut:]
+                        for name in obs:
+                            del obs[name][cut:]
+                        break
                 valid_len = float(np.linalg.norm(np.diff(drive.points, axis=0), axis=1).sum())
                 advance = min(rc["step"], valid_len)
                 if advance < 0.1:
@@ -506,6 +581,10 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         "n_forced_stops": stats["forced_stops"],
         "n_continued_on_alternative": stats["continued_on_alternative"],
         "n_slowed_down": stats["slowed_down"],
+        "n_committed": stats["committed"],
+        "n_stop_labels": stats["stops"],
+        "n_episodes_stalled": stats["stalled"],
+        "n_samples_stalled_dropped": stats["stalled_dropped"],
     }
     return arrays, scenes, meta
 

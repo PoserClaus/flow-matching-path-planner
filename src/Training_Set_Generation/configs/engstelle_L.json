@@ -1,0 +1,88 @@
+{
+  "seed": 0,
+  "n_scenes": 20,
+  "car": {
+    "radius": 0.3
+  },
+  "scene": {
+    "type": "engstelle",
+    "params": {
+      "bounds": [
+        0.0,
+        5.4,
+        -2.75,
+        2.75
+      ],
+      "l_prob": 1.0
+    }
+  },
+  "pairs": {
+    "from_scene": true,
+    "per_scene": 1,
+    "min_dist": 0.0,
+    "min_clearance": 0.4
+  },
+  "rollout": {
+    "enabled": true,
+    "step": 0.4,
+    "max_steps": 30,
+    "perturb_prob": 0.3,
+    "perturb_lateral": 0.15,
+    "perturb_yaw_deg": 30.0,
+    "stop_prob": 0.15,
+    "use_speed": true,
+    "max_dev": 0.1,
+    "start_v": [
+      0.0,
+      0.6
+    ]
+  },
+  "vehicle": {
+    "v_max": 0.8,
+    "a_max": 0.5,
+    "d_max": 0.8,
+    "omega_max": 1.5,
+    "a_lat_max": 0.6,
+    "alpha_max": 2.0,
+    "smoothing": 1.0,
+    "knot_spacing": 0.2
+  },
+  "solver": {
+    "type": "astar",
+    "params": {
+      "resolution": 0.1,
+      "max_paths": 5,
+      "min_path_distance": 0.5,
+      "max_length_ratio": 1.5,
+      "length_tau": 1.0,
+      "safety_margin": 0.05
+    }
+  },
+  "profiles": [
+    {
+      "name": "mittig",
+      "safety_margin": 0.05,
+      "clearance_weight": 1.0,
+      "clearance_range": 0.5
+    }
+  ],
+  "sensors": [
+    {
+      "type": "lidar",
+      "params": {
+        "n_beams": 1450,
+        "max_range": 12.0,
+        "dropouts": true
+      }
+    }
+  ],
+  "trajectory": {
+    "n_points": 21,
+    "horizon": "local",
+    "spacing": 0.1,
+    "expert_sees": "scan",
+    "cut_at_visibility": true,
+    "merge_distance": 0.2,
+    "min_length": 0.3
+  }
+}

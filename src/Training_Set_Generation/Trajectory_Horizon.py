@@ -16,8 +16,9 @@ import numpy as np
 
 from Solvers.Base_Solver import polyline_length
 
-END_HORIZON, END_GOAL, END_VISIBILITY = 0, 1, 2
-END_NAMES = {END_HORIZON: "Horizont", END_GOAL: "Ziel", END_VISIBILITY: "Sichtgrenze"}
+END_HORIZON, END_GOAL, END_VISIBILITY, END_STOP = 0, 1, 2, 3
+END_NAMES = {END_HORIZON: "Horizont", END_GOAL: "Ziel", END_VISIBILITY: "Sichtgrenze", END_STOP: "Stopp"}
+# END_STOP: der Experte findet keinen Weg und bleibt stehen (alle Punkte auf (0, 0), rollout.stop_label)
 
 
 def points_at(path: np.ndarray, s: np.ndarray) -> np.ndarray:

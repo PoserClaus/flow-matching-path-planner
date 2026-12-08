@@ -20,7 +20,7 @@ Arrays (M = Anzahl Samples, N = Punkte pro Trajektorie):
     mask           [M, N]     True = Punkt gehört zum Weg. Im Loss nur diese Punkte werten.
                               Bei "full" immer True.
     traj_length    [M]        Länge des gültigen (gekürzten) Teils in m
-    end_reason     [M]        Warum der Weg endet: 0 = Horizont, 1 = Ziel, 2 = Sichtgrenze
+    end_reason     [M]        Warum der Weg endet: 0 = Horizont, 1 = Ziel, 2 = Sichtgrenze, 3 = Stopp (kein Weg)
     weight         [M]        Gewicht des Wegs innerhalb seines Paars (Summe pro Paar = 1)
     length         [M]        Länge des ganzen Expertenwegs bis zum Ziel in m
     goal           [M, 3]     Zielpose im Weltframe

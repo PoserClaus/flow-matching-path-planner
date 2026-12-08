@@ -63,6 +63,19 @@ class ObservedScene:
         return cls(sensor_pose[:2], sensor_pose[2] + lidar.beam_angles, ranges,
                    lidar.cfg.max_range, scene.bounds, lidar.full_circle)
 
+    def remember(self, memory_points: np.ndarray | None) -> np.ndarray:
+        """Gedächtnis: Trefferpunkte früherer Scans derselben Fahrt dazunehmen. Was einmal als Hindernis
+        gesehen wurde, bleibt eins, auch wenn es jetzt verdeckt ist. Betrifft nur clearance (Planung);
+        visible/disk_visible bleiben beim aktuellen Scan (der gespeicherte Weg endet an dessen Sichtgrenze).
+        Rückgabe: alle Punkte (für den nächsten Scan)."""
+        if memory_points is not None and len(memory_points):
+            pts = np.vstack([memory_points, self.points]) if len(self.points) else np.asarray(memory_points)
+            _, keep = np.unique(np.round(pts / POINT_SPACING).astype(np.int64), axis=0, return_index=True)
+            self.points = pts[np.sort(keep)]
+            self._p = self.points - self.origin
+            self._p2 = (self._p ** 2).sum(1)
+        return self.points
+
     # ── Abfragen für den Solver ─────────────────────────────────────────────
     def clearance(self, points) -> np.ndarray | float:
         pts = np.asarray(points, dtype=np.float64)
