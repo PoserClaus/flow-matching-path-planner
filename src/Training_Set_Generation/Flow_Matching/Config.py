@@ -21,7 +21,9 @@ class TrainConfig:
     use_goal: bool = True          # Ziel (x, y) im Fahrzeugframe
     use_speed: bool = True         # v0, omega0
     lidar_bins: int = 360          # Strahlen werden auf so viele Sektoren zusammengefasst (Minimum je Sektor)
-    lidar_encoding: str = "inverse"  # "inverse": min_range / r (nah = 1, fern -> 0); "linear": r / max_range
+    lidar_encoding: str = "inverse"  # "inverse": min_range / r (nah = 1, fern -> 0); "linear": r / max_range;
+                                     # "cartesian": nächster Treffer je Sektor als (x, y) im Fahrzeugframe
+    cartesian_range: float = 4.0   # m, "cartesian": Punkte werden durch diesen Wert geteilt, weiter weg = auf dem Kreis
     goal_scale: float = 4.0        # m, Ziel wird durch diesen Wert geteilt
     traj_scale: float = 2.0        # m, Wegpunkte werden durch diesen Wert geteilt (Horizont 2 m -> ca. [-1, 1])
 

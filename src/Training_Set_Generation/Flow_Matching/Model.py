@@ -65,4 +65,5 @@ def build_model(cfg: TrainConfig, lidar_dim: int, cond_dim: int) -> FlowMLP:
 
 def input_dims(cfg: TrainConfig) -> tuple[int, int]:
     """Eingabegrößen allein aus der Config (z. B. für die Parameterzahl vor dem Laden der Daten)."""
-    return (2 * cfg.lidar_bins if cfg.use_lidar else 0), (2 if cfg.use_goal else 0) + (2 if cfg.use_speed else 0)
+    per_bin = 3 if cfg.lidar_encoding == "cartesian" else 2
+    return (per_bin * cfg.lidar_bins if cfg.use_lidar else 0), (2 if cfg.use_goal else 0) + (2 if cfg.use_speed else 0)

@@ -59,8 +59,10 @@ def _config_form(base: TrainConfig, datasets: list[str]) -> TrainConfig:
                 help="Die 1450 Strahlen werden zu so vielen Sektoren zusammengefasst (nächstes Hindernis "
                      "je Sektor). Plus pro Sektor der Anteil Strahlen mit Echo. Eingabegröße = 2 × Sektoren.")
             c["lidar_encoding"] = c2.selectbox(
-                "Abstand kodieren als", ["inverse", "linear"], ["inverse", "linear"].index(c["lidar_encoding"]),
-                format_func={"inverse": "1 / Abstand (nah = groß)", "linear": "Abstand / Reichweite"}.get,
+                "Abstand kodieren als", ["inverse", "linear", "cartesian"],
+                ["inverse", "linear", "cartesian"].index(c["lidar_encoding"]),
+                format_func={"inverse": "1 / Abstand (nah = groß)", "linear": "Abstand / Reichweite",
+                             "cartesian": "Punkt (x, y) im Fahrzeugframe"}.get,
                 help="1 / Abstand betont nahe Hindernisse, die für die nächsten 2 m zählen.")
         c1, c2 = st.columns(2)
         c["traj_scale"] = c1.number_input("Weg teilen durch (m)", 0.1, 10.0, float(c["traj_scale"]), 0.1,

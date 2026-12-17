@@ -21,12 +21,14 @@ Jeder Ordner enthält ein trainiertes Netz:
 | [06_engstelle3000_512x4](06_engstelle3000_512x4) | 512 × 4 | 1.151.464 | 3000 Szenen T | 2,7 % (Test T) |
 | [07_mix_v1_512x4](07_mix_v1_512x4) | 512 × 4 | 1.151.464 | 3000 T + 500 zufällige Kisten + 1000 Kisten im Weg (Experte v1) | 2,4 % (Test T) |
 | [08_mix_v2_512x4](08_mix_v2_512x4) | 512 × 4 | 1.151.464 | 3000 T + 500 zufällige Kisten + 1000 Kisten im Weg / Taschen (Experte v2) | 2,1 % (Test T) |
+| [09_kartesisch_512x4](09_kartesisch_512x4) | 512 × 4 | 1.243.624 | wie 08, LiDAR als Punkte (x, y) im Fahrzeugframe | 2,6 % (Test T) |
 
 \* Anteil der gezogenen Wege, bei denen der Fahrzeugkreis (r = 0,3 m) ein Hindernis berührt. „Val“ = Validierungsszenen des
 300er-Datensatzes; „Test T“ = eigenes Testset `engstelle_test_seed12345` (100 fremde Szenen). Ergebnisse je Szenenklasse
-(Kisten im Weg, Taschen, Stopp) stehen in den README-Dateien von 06–08.
+(Kisten im Weg, Taschen, Stopp) stehen in den README-Dateien von 06–09.
 
-**Empfehlung:** `08_mix_v2_512x4`. Es ist das einzige Modell, das in Sackgassen umdreht oder stehen bleibt.
+**Empfehlung:** `08_mix_v2_512x4`. Zusammen mit 09 sind es die einzigen Modelle, die in Sackgassen umdrehen oder stehen bleiben; 08 ist in allen Klassen etwas besser.
+09 ist das neueste Modell, mit kartesischer LiDAR-Eingabe (siehe Abschnitt 13 in [../EXPERIMENTE.md](../EXPERIMENTE.md)).
 
 ## Was das Netz macht
 
@@ -48,7 +50,7 @@ Alle Größen im **Fahrzeugframe**: Ursprung = Fahrzeugmitte (base_link), x nach
 
 | Eingang | Rohform | Aufbereitung fürs Netz |
 |---|---|---|
-| LiDAR-Scan | 1450 Abstände in m, Strahl i zeigt nach i · 360° / 1450 (0 = vorne, gegen den Uhrzeigersinn), `inf` = kein Echo; Sensor 0,074 m vor der Fahrzeugmitte | `lidar_bins` Sektoren (360, bei 01–03: 180). Pro Sektor 2 Werte: `min(0,15 m / r_min, 1)` (nah = 1, fern → 0; ohne Echo zählt r = 12 m) und der Anteil Strahlen mit Echo. Ergibt 720 (bzw. 360) Zahlen, zuerst alle Abstandswerte, dann alle Echo-Anteile |
+| LiDAR-Scan | 1450 Abstände in m, Strahl i zeigt nach i · 360° / 1450 (0 = vorne, gegen den Uhrzeigersinn), `inf` = kein Echo; Sensor 0,074 m vor der Fahrzeugmitte | `lidar_bins` Sektoren (360, bei 01–03: 180). Pro Sektor 2 Werte: `min(0,15 m / r_min, 1)` (nah = 1, fern → 0; ohne Echo zählt r = 12 m) und der Anteil Strahlen mit Echo. Ergibt 720 (bzw. 360) Zahlen, zuerst alle Abstandswerte, dann alle Echo-Anteile. **Modell 09:** stattdessen 3 Werte pro Sektor (nächster Treffer als x, y im Fahrzeugframe / 4 m, Echo-Anteil), 1080 Zahlen |
 | Ziel | (x, y) in m | geteilt durch `goal_scale` = 4 m |
 | Geschwindigkeit | v0 in m/s, ω0 in rad/s | v0 / 0,8, ω0 / 1,5 |
 
@@ -67,7 +69,7 @@ Hinweise zum Scan:
 - **Abstand:** Die Punkte folgen im Abstand von etwa 0,1 m, der Weg ist also höchstens 2 m lang.
 - **Ende:** Der Weg endet früher, wenn das Ziel erreicht ist oder der Fahrzeugkreis den gesehenen Freiraum verlässt
   (Sichtgrenze). Die restlichen Punkte liegen dann gesammelt auf dem letzten Punkt.
-- **Stehen bleiben:** nur bei Modell 08. Alle Punkte liegen nahe (0, 0), im Test als „alle Punkte innerhalb von 0,15 m“
+- **Stehen bleiben:** nur bei Modell 08 und 09. Alle Punkte liegen nahe (0, 0), im Test als „alle Punkte innerhalb von 0,15 m“
   gewertet. Der Experte gibt das aus, wenn es keinen Weg zum Ziel gibt.
 - **Ungeglättet:** Die Wege sind ungeglättet (A*-Experte auf 0,1-m-Raster, mit Abstandskosten). Die Geschwindigkeit ist nicht
   Teil der Ausgabe.
@@ -85,7 +87,34 @@ model, cfg, history = load_run("Flow_Matching/Modelle/08_mix_v2_512x4", "cpu")
 # ziehen(...) aus beispiel_ziehen.py: Scan [1450], Ziel (x, y), v0, ω0 -> [K, 20, 2] in m
 ```
 
-Zum Laden wird der Code in `src/Training_Set_Generation/Flow_Matching/` gebraucht (`Config.py`, `Model.py`, `Train.py`, `Data.py`).
+Zum Laden wird der Code in `src/Training_Set_Generation/` gebraucht, nicht nur `Flow_Matching/`. `Train.py` und `Data.py`
+importieren auch `Car_Model.py`, `Dataset_Format.py`, `Scenes/` und `Solvers/`. Am einfachsten den ganzen Ordner
+deployen, die Pakete aus `requirements.txt` installieren und `src/Training_Set_Generation` in den Python-Pfad legen
+(das Beispielskript macht das selbst).
+
+## Selbst trainieren
+
+`train(cfg)` in `Flow_Matching/Train.py` trainiert ein Modell und gibt den Run-Ordner zurück. Der Run-Ordner hat
+dasselbe Format wie die Modellordner hier und lässt sich mit `load_run` laden.
+
+```bash
+cd src/Training_Set_Generation
+python -m Flow_Matching.Train Test_Sets/engstelle_3000 Test_Sets/engstelle_kisten_500 \
+    Test_Sets/engstelle_wegkisten_v2_1000 --config Flow_Matching/configs/gross_512x4.json
+```
+
+```python
+import json
+from Flow_Matching.Config import TrainConfig
+from Flow_Matching.Train import train
+with open("Flow_Matching/Modelle/08_mix_v2_512x4/config.json", encoding="utf-8") as f:
+    cfg = TrainConfig.from_dict(json.load(f))                                # oder eigene Config
+cfg.datasets = ["Test_Sets/engstelle_3000", "Test_Sets/engstelle_kisten_500", "Test_Sets/engstelle_wegkisten_v2_1000"]
+run_dir = train(cfg)
+```
+
+Die Datensätze liegen nicht im Repository. Sie werden mit den Configs in `configs/` neu erzeugt (Seed 0, siehe README des
+jeweiligen Modells).
 
 ## Grenzen
 

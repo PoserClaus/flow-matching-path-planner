@@ -28,8 +28,15 @@ from Dataset_Format import dataset_files, load_dataset
 from .Config import TrainConfig
 
 
+LIDAR_MOUNT_X = 0.074     # m, Sensor vor der Fahrzeugmitte (Sensors/Lidar.py, mount_x)
+
+
 def lidar_features(scans: np.ndarray, cfg: TrainConfig, max_range: float, min_range: float) -> np.ndarray:
-    """[M, n_beams] Abstände (inf = kein Echo) -> [M, 2 * bins]."""
+    """[M, n_beams] Abstände (inf = kein Echo) -> [M, 2 * bins] ("inverse", "linear") bzw. [M, 3 * bins] ("cartesian").
+
+    "cartesian": pro Sektor der nächste Treffer als Punkt (x, y) im Fahrzeugframe (x vorne, y links, Ursprung =
+    Fahrzeugmitte), geteilt durch cartesian_range. Weiter entfernte Treffer und Sektoren ohne Echo liegen auf dem
+    Kreis mit Radius cartesian_range in Strahlrichtung. Reihenfolge: alle x, alle y, alle Echo-Anteile."""
     M, n = scans.shape
     hit = np.isfinite(scans)
     r = np.where(hit, scans, max_range).astype(np.float32)
@@ -37,6 +44,17 @@ def lidar_features(scans: np.ndarray, cfg: TrainConfig, max_range: float, min_ra
     r_min = np.minimum.reduceat(r, starts, axis=1)                       # nächstes Hindernis im Sektor
     counts = np.diff(np.append(starts, n))
     hit_share = np.add.reduceat(hit.astype(np.float32), starts, axis=1) / counts
+    if cfg.lidar_encoding == "cartesian":
+        # Strahl des nächsten Treffers je Sektor: nach (Sektor, Abstand) sortieren, erster Eintrag je Sektor
+        sector = np.repeat(np.arange(cfg.lidar_bins), counts)
+        order = np.argsort(sector[None, :] * 1000.0 + r, axis=1, kind="stable")
+        beam = order[:, starts]                                          # [M, bins] Strahlindex
+        ang = beam * (2 * np.pi / n)
+        D = cfg.cartesian_range
+        rr = np.minimum(r_min, D)
+        x = (LIDAR_MOUNT_X + rr * np.cos(ang)) / D
+        y = (rr * np.sin(ang)) / D
+        return np.concatenate([x, y, hit_share], axis=1).astype(np.float32)
     if cfg.lidar_encoding == "inverse":
         f = np.clip(min_range / np.maximum(r_min, 1e-3), 0.0, 1.0)
     elif cfg.lidar_encoding == "linear":
