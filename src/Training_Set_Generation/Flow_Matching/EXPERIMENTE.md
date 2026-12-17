@@ -385,8 +385,112 @@ Polar bleibt Standard. Die kartesische Option bleibt im Code und ist für weiter
 
 ---
 
+## 14. Erster Test auf dem Roboter, Simulation und Mix v3
+
+**Beobachtungen mit Modell 08 auf dem Roboter** (offener Raum, eine Kiste, Pure Pursuit):
+- Liegt das Ziel mehr als etwa ±45° neben dem Roboter, werden die Wege deutlich schlechter.
+- Steht eine Kiste genau zwischen Roboter und Ziel, fährt er hinein oder ist unentschlossen.
+- Der Roboter wendet nie auf der Stelle; die Wege haben immer einen kleinen Radius.
+
+**Gemessene Fahrzeugdaten:** v_max 1,43 m/s, ω_max etwa 1,0 rad/s, Beschleunigung 2,6 m/s²,
+Bremsen 3,4 m/s². Bisher waren im Datensatz 0,8 m/s, 0,5 m/s² und 0,8 m/s² angenommen.
+
+**Simulation** (`sim_tests.py`, Scratchpad): Drehtest auf der Stelle, Kiste seitlich verschoben
+zwischen Start und Ziel, v0-Sweep mit Kiste mittig. Modell 08 zeigt alle drei Probleme.
+
+**Ursache:** Lücken in den Trainingsdaten.
+- Ziel hinter dem Roboter: nur 0,4 % der Samples in Engstelle und Kisten.
+- Wendung aus dem Stand: nur 3–4 % der Labels beginnen mit einem Knick über 90°.
+- Dazu das zu träge Fahrzeugmodell.
+
+**Änderungen v3:**
+- Neue Szene `offener_raum`: 1–2 Kisten auf der Linie Start–Ziel, 0–2 freie Kisten.
+- Rollout-Option `turn_prob`: Zusätzliche Posen im Stand mit zufälliger Richtung, bei der Hälfte mit ω0 ≠ 0.
+- Fahrzeugdaten wie gemessen, start_v bis 1,43 m/s.
+- `TrainConfig.v_norm` / `omega_norm`: Die Normierung bleibt bei 0,8 / 1,5 und damit kompatibel zum Code auf dem Roboter.
+- Daten: offener_raum_v3_2000, engstelle_v3_3000, engstelle_kisten_v3_500, engstelle_wegkisten_v3_1000,
+  insgesamt 68.783 Trainings-Samples. Netz 512×4, 1000 Epochen, Val-Loss 0,0034.
+
+**Ergebnis Simulation, Drehtest** (Fortschritt zum Ziel je Wegmeter / Kollision):
+
+| Zielwinkel | 08 frei | v3 frei | 08 Kiste seitlich | v3 Kiste seitlich |
+|---|---|---|---|---|
+| 0–45° | 0,97 / 0 % | 1,00 / 0 % | 0,84 / 17 % | 0,78 / 0 % |
+| 46–90° | 0,73 / 0 % | 1,00 / 0 % | 0,54 / 26 % | 0,79 / 0 % |
+| 91–135° | 0,41 / 0 % | 1,00 / 0 % | 0,17 / 12 % | 0,80 / 0 % |
+| 136–180° | 0,16 / 1 % | 1,00 / 0 % | 0,21 / 28 % | 0,79 / 0 % |
+
+Die Startrichtung weicht bei v3 im Median 2° vom Experten ab (bei 08 waren es bis zu 67°).
+v3 wendet auf der Stelle.
+
+**Kiste mittig, Anteil der Wege in die Kiste:**
+
+| v0 (m/s) | 0 | 0,3 | 0,6 | 0,8 | 1,0–1,43 |
+|---|---|---|---|---|---|
+| 08 | 45 % | 53 % | 62 % | 69 % | 61–66 % |
+| v3 | 17 % | 48 % | 91 % | 100 % | 100 % |
+
+Aus dem Stand ist v3 deutlich besser. Bei Fahrt ist es schlechter als 08. Bei Versatz ±0,1 m
+zur Mitte und v0 = 0 wählt v3 jetzt beide Seiten (bei 08 gab es immer nur eine).
+
+**Ursache für die Fahrt-Schwäche:** Kann der Experte beim Fahren keinen Weg aus v0 heraus fahren
+(Kiste direkt voraus), speichert er an dieser Pose **kein Sample**, sondern bremst und labelt erst
+die langsamere Pose. Deshalb kommt „schnell, Kiste direkt voraus“ in den Daten nicht vor. Das Netz
+extrapoliert „schnell“ als „geradeaus“. Mit start_v bis 1,43 m/s ist die Lücke größer geworden.
+
+**Alte Testsets** (Kollision pro Sample, ungekürzt / gekürzt mit verrauschtem Scan):
+
+| Testset | 08 | v3 |
+|---|---|---|
+| T | 2,1 / 0,8 % | 3,6 / 1,4 % |
+| L | 2,5 / 1,1 % | 4,1 / 1,9 % |
+| Kisten | 2,8 / 1,0 % | 5,1 / 2,2 % |
+| Wegkisten v1 | 11,2 / 4,7 % | 15,0 / 6,5 % |
+| v2 Kiste im Weg | 6,1 / 2,4 % | 9,1 / 3,4 % |
+| v2 Tasche einseitig | 4,1 / 1,0 % | 6,1 / 2,4 % |
+| v2 Tasche zu | 2,4 / 1,0 % | 5,1 / 2,2 % |
+| Offener Raum v3 (neu) | 6,6 / 1,9 % | 3,1 / 1,1 % |
+
+Stopp erkannt (Tasche zu): 88,6 % → 80,9 %. Auf den alten Testsets ist v3 etwa 1–2 Prozentpunkte
+schlechter. Ein Teil davon kommt daher, dass die alten Labels mit dem alten, trägen Fahrzeugmodell
+erzeugt wurden.
+
+---
+
+## 15. Mix v3b: blockierte Fahrt-Posen labeln
+
+**Änderung:** neue Rollout-Option `label_blocked` (Default aus).
+- Bisher: Ist beim Fahren kein Weg aus v0 heraus fahrbar, speichert der Experte an dieser Pose kein Sample.
+- Neu: Er speichert dort die Wege, die nur „zu schnell“ sind, also in Fahrtrichtung beginnen und mit Abbremsen fahrbar sind. Danach bremst er wie bisher.
+- Configs `configs/*_v3b.json` = v3 + `label_blocked`. Daten: 99.323 Samples (v3: 85.723, etwa +15 %).
+- Training wie Mix v3. Lauf `Runs/2026-12-17_21-52-47`, Val-Loss 0,0037.
+
+**Kiste mittig, Anteil der Wege in die Kiste:**
+
+| v0 (m/s) | 0 | 0,3 | 0,6 | 0,8 | 1,0 | 1,2 | 1,43 |
+|---|---|---|---|---|---|---|---|
+| 08 | 45 % | 53 % | 62 % | 69 % | 66 % | 61 % | 66 % |
+| v3 | 17 % | 48 % | 91 % | 100 % | 100 % | 100 % | 100 % |
+| v3b | 5 % | 5 % | 3 % | 3 % | 5 % | 2 % | 6 % |
+
+Die restlichen Wege weichen aus (links 8–14 %, rechts 38–64 %) oder enden vor der Kiste
+(19–47 %, bei höherer Geschwindigkeit mehr). Der Drehtest bleibt so gut wie bei v3
+(Fortschritt 1,00 frei, 0,79–0,81 mit Kiste, keine Kollision).
+
+**Testsets** (Kollision gekürzt, verrauschter Scan; v3 → v3b):
+T 1,4 → 1,1 %, L 1,9 → 1,5 %, Kisten 2,2 → 1,9 %, Wegkisten v1 6,5 → 6,3 %,
+v2 Kiste 3,4 → 3,8 %, v2 einseitig 2,4 → 1,8 %, v2 zu 2,2 → 1,2 %, offener Raum 1,1 → 1,1 %.
+Modell 08 bleibt auf den alten Engstellen-Testsets leicht vorn (0,8–1,0 %).
+Stopp erkannt (Tasche zu): 74,6 % (v3 80,9 %, 08 88,6 %).
+
+**Erkenntnis:** Die Datenlücke „schnell, Hindernis direkt voraus“ war die Ursache. Mix v3b
+ist der Kandidat für den nächsten Test auf dem Roboter.
+
+---
+
 ## Offene Punkte
 
 - Training mit `use_mask` und voller Maske für Stopp-Labels (Schritt 12, Teil 2).
 - Scan-Ausfälle beim Kürzen vorsichtiger behandeln: Ein Strahl ohne Echo zählt derzeit als frei bis 12 m.
 - Optional: kartesische Kodierung mit einem zweiten Seed oder mit inverser Abstandsskalierung wiederholen, um den Abstand abzusichern.
+- Stopp-Erkennung in Sackgassen ist mit v3/v3b gesunken (88,6 → 74,6 %), prüfen.

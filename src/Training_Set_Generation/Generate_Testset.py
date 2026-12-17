@@ -96,6 +96,14 @@ ROLLOUT_DEFAULTS = {
     "stall_window": 0,            # > 0: Pendelfilter. Wird in den letzten stall_window Schritten mindestens
     "stall_max": 3,               #      stall_max-mal der Restweg nicht kürzer, endet die Fahrt und die Posen
                                   #      dieser Schritte werden verworfen
+    "turn_prob": 0.0,             # > 0: an so einem Anteil der Posen zusätzlich ein Sample "steht, beliebig gedreht":
+                                  #      gleiche Stelle, Richtung gleichverteilt über 360°, v0 = 0, mit turn_omega_prob
+                                  #      ein omega0 != 0 (dreht gerade auf der Stelle). Lehrt Wenden und Ziele hinten
+    "turn_omega_prob": 0.5,       # Anteil dieser Samples mit omega0 gleichverteilt in [-omega_max, omega_max]
+    "label_blocked": False,       # True: ist beim Fahren kein Weg aus v0 heraus fahrbar, trotzdem an dieser Pose die
+                                  #       Wege speichern, die nur zu schnell sind (Richtung passt, mit Abbremsen
+                                  #       fahrbar). Lehrt "schnell, Hindernis direkt voraus". Danach wird wie bisher
+                                  #       gebremst
 }
 
 # Defaults für config["vehicle"]: Grenzen des Fahrzeugs für Geschwindigkeitsprofil und Fahrbarkeit
@@ -262,7 +270,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     samples = {k: [] for k in keys}
     obs = {s.name: [] for s in sensors}
     stats = {"merged": 0, "too_short": 0, "failed": 0, "pairs": 0, "infeasible_paths": 0, "forced_stops": 0,
-             "continued_on_alternative": 0, "slowed_down": 0,
+             "continued_on_alternative": 0, "slowed_down": 0, "labeled_blocked": 0,
              "committed": 0, "stops": 0, "stalled": 0, "stalled_dropped": 0}
     scenes = []
     episode_id = 0
@@ -349,18 +357,20 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                     trajs.append(pts); masks.append(mask); cut_lengths.append(s_cut); reasons.append(reason)
             keep = [k for k in range(len(plans)) if cut_lengths[k] >= min(tc["min_length"], plans[k].length)]
             n_short = len(plans) - len(keep)
-            n_bad, v_ok = 0, 0.0
+            n_bad, v_ok, slow = 0, 0.0, []
             if moving:          # nur Wege, die aus v0 heraus fahrbar sind (kein Richtungssprung, kein Umdrehen)
                 checks = {k: start_feasible(world_to_vehicle(trajs[k][masks[k]], pose), vcfg, v0, rc["max_dev"])
                           for k in keep}
                 ok = [k for k in keep if checks[k][0]]
+                slow = [k for k in keep if checks[k][1] == "zu schnell für diesen Weg"]
                 v_ok = max((c[2] for c in checks.values()), default=0.0)
                 n_bad, keep = len(keep) - len(ok), ok
-            return trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok
+            return trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok, slow
 
-        trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok = prepare(plans)
+        trajs, masks, cut_lengths, reasons, keep, n_short, n_bad, v_ok, slow = prepare(plans)
         stats["too_short"] += n_short
         stats["infeasible_paths"] += n_bad
+        blocked = None                                      # gesetzt: Wege gespeichert, danach trotzdem bremsen
         if moving and not keep:
             # Kein Profilweg setzt die Fahrt fort (die kürzesten Wege liegen jetzt z. B. auf der anderen
             # Seite einer Kiste). Dann Alternativen suchen: weiterfahren, wenn es einen fahrbaren Weg
@@ -368,9 +378,19 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             alt = [Plan(s.waypoints, s.length, s.weight, -1) for s in expert.default_solver.solve(world, pose, goal)]
             res = prepare(alt)
             if not res[4]:
-                return ("blocked", max(v_ok, res[7]))      # höchste Geschwindigkeit, bei der ein Weg ginge
-            plans, (trajs, masks, cut_lengths, reasons, keep, _, _, _) = alt, res
-            stats["continued_on_alternative"] += 1
+                blocked = ("blocked", max(v_ok, res[7]))   # höchste Geschwindigkeit, bei der ein Weg ginge
+                if not rc["label_blocked"]:
+                    return blocked
+                # Wege speichern, die nur mit Abbremsen fahrbar sind (Profilwege zuerst, sonst Alternativen)
+                if not slow and res[8]:
+                    plans, (trajs, masks, cut_lengths, reasons, _, _, _, _, slow) = alt, res
+                if not slow:
+                    return blocked
+                keep = slow
+                stats["labeled_blocked"] += 1
+            else:
+                plans, (trajs, masks, cut_lengths, reasons, keep, _, _, _, _) = alt, res
+                stats["continued_on_alternative"] += 1
         if not keep:
             stats["failed"] += 1
             return None
@@ -416,7 +436,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                 obs[name].append(z)
             out.append(Candidate(rel[masks[k]], pl.length, pl.profile, w, pl.waypoints))
         stats["pairs"] += 1
-        return out
+        return blocked if blocked is not None else out
 
     for i in range(config["n_scenes"]):
         scene = scene_gen.sample(rng)
@@ -485,6 +505,11 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                     p2 = perturb_pose(pose, scene, car, rc, rng)
                     if p2 is not None:
                         add_pair(scene, scene_id, p2, goal, step, True, v0, w0, mem, prev)
+                if rc["enabled"] and rc["turn_prob"] > 0 and rng.random() < rc["turn_prob"]:
+                    p3 = np.array([*pose[:2], rng.uniform(-np.pi, np.pi)])
+                    w3 = (float(rng.uniform(-vcfg.omega_max, vcfg.omega_max))
+                          if rng.random() < rc["turn_omega_prob"] else 0.0)
+                    add_pair(scene, scene_id, p3, goal, step, True, 0.0, w3, mem, prev)
                 if not rc["enabled"]:
                     break
 
@@ -581,6 +606,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         "n_forced_stops": stats["forced_stops"],
         "n_continued_on_alternative": stats["continued_on_alternative"],
         "n_slowed_down": stats["slowed_down"],
+        "n_labeled_blocked": stats["labeled_blocked"],
         "n_committed": stats["committed"],
         "n_stop_labels": stats["stops"],
         "n_episodes_stalled": stats["stalled"],

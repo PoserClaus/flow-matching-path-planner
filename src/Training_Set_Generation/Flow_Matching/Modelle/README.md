@@ -22,13 +22,17 @@ Jeder Ordner enthält ein trainiertes Netz:
 | [07_mix_v1_512x4](07_mix_v1_512x4) | 512 × 4 | 1.151.464 | 3000 T + 500 zufällige Kisten + 1000 Kisten im Weg (Experte v1) | 2,4 % (Test T) |
 | [08_mix_v2_512x4](08_mix_v2_512x4) | 512 × 4 | 1.151.464 | 3000 T + 500 zufällige Kisten + 1000 Kisten im Weg / Taschen (Experte v2) | 2,1 % (Test T) |
 | [09_kartesisch_512x4](09_kartesisch_512x4) | 512 × 4 | 1.243.624 | wie 08, LiDAR als Punkte (x, y) im Fahrzeugframe | 2,6 % (Test T) |
+| [10_mix_v3b_512x4](10_mix_v3b_512x4) | 512 × 4 | 1.151.464 | 2000 offener Raum + 3000 T + 500 Kisten + 1000 Kisten im Weg / Taschen, gemessene Fahrzeuggrenzen, Wenden, Ausweichen bei Fahrt | 3,0 % (Test T) |
 
 \* Anteil der gezogenen Wege, bei denen der Fahrzeugkreis (r = 0,3 m) ein Hindernis berührt. „Val“ = Validierungsszenen des
 300er-Datensatzes; „Test T“ = eigenes Testset `engstelle_test_seed12345` (100 fremde Szenen). Ergebnisse je Szenenklasse
-(Kisten im Weg, Taschen, Stopp) stehen in den README-Dateien von 06–09.
+(Kisten im Weg, Taschen, Stopp) stehen in den README-Dateien von 06–10.
 
-**Empfehlung:** `08_mix_v2_512x4`. Zusammen mit 09 sind es die einzigen Modelle, die in Sackgassen umdrehen oder stehen bleiben; 08 ist in allen Klassen etwas besser.
-09 ist das neueste Modell, mit kartesischer LiDAR-Eingabe (siehe Abschnitt 13 in [../EXPERIMENTE.md](../EXPERIMENTE.md)).
+**Empfehlung:** `10_mix_v3b_512x4` für den Roboter. Es plant auch zu Zielen seitlich und hinter dem Roboter, wendet auf
+der Stelle und weicht einer Kiste direkt voraus auch bei Fahrt aus (Abschnitte 14 und 15 in [../EXPERIMENTE.md](../EXPERIMENTE.md)).
+Gleiche Eingänge und Ausgänge wie 08, also direkt austauschbar. Auf den alten Engstellen-Testsets ist `08_mix_v2_512x4`
+etwas besser, und es erkennt Sackgassen häufiger (89 % statt 75 %).
+09 nutzt eine kartesische LiDAR-Eingabe (Abschnitt 13) und ist schlechter als 08.
 
 ## Was das Netz macht
 
@@ -69,7 +73,7 @@ Hinweise zum Scan:
 - **Abstand:** Die Punkte folgen im Abstand von etwa 0,1 m, der Weg ist also höchstens 2 m lang.
 - **Ende:** Der Weg endet früher, wenn das Ziel erreicht ist oder der Fahrzeugkreis den gesehenen Freiraum verlässt
   (Sichtgrenze). Die restlichen Punkte liegen dann gesammelt auf dem letzten Punkt.
-- **Stehen bleiben:** nur bei Modell 08 und 09. Alle Punkte liegen nahe (0, 0), im Test als „alle Punkte innerhalb von 0,15 m“
+- **Stehen bleiben:** nur bei Modell 08, 09 und 10. Alle Punkte liegen nahe (0, 0), im Test als „alle Punkte innerhalb von 0,15 m“
   gewertet. Der Experte gibt das aus, wenn es keinen Weg zum Ziel gibt.
 - **Ungeglättet:** Die Wege sind ungeglättet (A*-Experte auf 0,1-m-Raster, mit Abstandskosten). Die Geschwindigkeit ist nicht
   Teil der Ausgabe.
@@ -78,12 +82,12 @@ Hinweise zum Scan:
 
 ```bash
 cd src/Training_Set_Generation
-python Flow_Matching/Modelle/beispiel_ziehen.py Flow_Matching/Modelle/08_mix_v2_512x4
+python Flow_Matching/Modelle/beispiel_ziehen.py Flow_Matching/Modelle/10_mix_v3b_512x4
 ```
 
 ```python
 from Flow_Matching.Train import load_run
-model, cfg, history = load_run("Flow_Matching/Modelle/08_mix_v2_512x4", "cpu")
+model, cfg, history = load_run("Flow_Matching/Modelle/10_mix_v3b_512x4", "cpu")
 # ziehen(...) aus beispiel_ziehen.py: Scan [1450], Ziel (x, y), v0, ω0 -> [K, 20, 2] in m
 ```
 

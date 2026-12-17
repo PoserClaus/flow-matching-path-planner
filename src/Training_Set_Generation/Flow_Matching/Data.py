@@ -107,6 +107,8 @@ def encode(data: dict, cfg: TrainConfig, idx: np.ndarray | None = None) -> dict:
         cond.append(data["goal_rel"][idx, :2] / cfg.goal_scale)
     if cfg.use_speed:
         v_max, w_max = _vehicle_limits(meta)
+        v_max = cfg.v_norm if cfg.v_norm is not None else v_max
+        w_max = cfg.omega_norm if cfg.omega_norm is not None else w_max
         cond.append(np.stack([data["v0"][idx] / v_max, data["omega0"][idx] / w_max], -1))
     out["cond"] = (np.concatenate(cond, -1) if cond else np.zeros((len(idx), 0))).astype(np.float32)
     out["x1"] = (data["traj"][idx, 1:, :] / cfg.traj_scale).reshape(len(idx), -1).astype(np.float32)

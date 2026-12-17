@@ -12,11 +12,13 @@ from .Random_Boxes_Random_Start_Random_Target import RandomBoxesRandomStart, Ran
 from .Parcours import Parcours, ParcoursConfig
 from .Wall_Approach import WallApproach, WallApproachConfig
 from .Passage import Passage, PassageConfig
+from .Open_Room import OpenRoom, OpenRoomConfig
 
 SCENES: dict[str, type[SceneGenerator]] = {
     "random_boxes_random_start": RandomBoxesRandomStart,
     "parcours": Parcours,
     "wand": WallApproach,
     "engstelle": Passage,
+    "offener_raum": OpenRoom,
 }
  

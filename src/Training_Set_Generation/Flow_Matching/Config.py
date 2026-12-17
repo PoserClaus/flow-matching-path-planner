@@ -26,6 +26,9 @@ class TrainConfig:
     cartesian_range: float = 4.0   # m, "cartesian": Punkte werden durch diesen Wert geteilt, weiter weg = auf dem Kreis
     goal_scale: float = 4.0        # m, Ziel wird durch diesen Wert geteilt
     traj_scale: float = 2.0        # m, Wegpunkte werden durch diesen Wert geteilt (Horizont 2 m -> ca. [-1, 1])
+    v_norm: float | None = None    # m/s, v0 wird durch diesen Wert geteilt. None: v_max aus dem Datensatz (alte Runs, 0,8)
+    omega_norm: float | None = None  # rad/s, omega0 wird durch diesen Wert geteilt. None: omega_max aus dem Datensatz (1,5)
+                                     # Fest setzen, wenn Datensätze mit verschiedenen Fahrzeuggrenzen gemischt werden
 
     # ── Netz ─────────────────────────────────────────────────────────────────
     lidar_hidden: int = 256        # versteckte Breite des LiDAR-Encoders

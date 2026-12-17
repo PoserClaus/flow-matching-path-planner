@@ -20,7 +20,7 @@ from Flow_Matching.Data import lidar_features          # noqa: E402
 from Flow_Matching.Train import load_run, sample       # noqa: E402
 
 N_BEAMS, MAX_RANGE, MIN_RANGE = 1450, 12.0, 0.15        # RPLIDAR A2M12 wie im Datensatz
-V_MAX, OMEGA_MAX = 0.8, 1.5                             # Normierung von v0 / omega0 im Training
+V_MAX, OMEGA_MAX = 0.8, 1.5                             # Normierung von v0 / omega0 (Modelle 01-09)
 
 
 def ziehen(model, cfg, scan, goal_xy, v0=0.0, omega0=0.0, k=8, seed=0):
@@ -33,7 +33,9 @@ def ziehen(model, cfg, scan, goal_xy, v0=0.0, omega0=0.0, k=8, seed=0):
     if cfg.use_goal:
         cond += [goal_xy[0] / cfg.goal_scale, goal_xy[1] / cfg.goal_scale]
     if cfg.use_speed:
-        cond += [v0 / V_MAX, omega0 / OMEGA_MAX]
+        v_norm = getattr(cfg, "v_norm", None) or V_MAX          # ab Modell 10 in der Config, sonst 0,8 / 1,5
+        w_norm = getattr(cfg, "omega_norm", None) or OMEGA_MAX
+        cond += [v0 / v_norm, omega0 / w_norm]
     lid = torch.from_numpy(np.repeat(lidar, k, 0))
     cnd = torch.tensor([cond] * k, dtype=torch.float32)
     g = torch.Generator().manual_seed(seed)
