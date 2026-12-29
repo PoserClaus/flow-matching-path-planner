@@ -65,7 +65,10 @@ def save_dataset(path: str, arrays: dict[str, np.ndarray], scenes: list[dict], m
 
 
 def load_dataset(path: str) -> dict:
-    """Lädt den Datensatz. Rückgabe: Arrays wie oben, plus 'scenes' (Liste) und 'meta' (dict)."""
+    """Lädt den Datensatz. Rückgabe: Arrays wie oben, plus 'scenes' (Liste) und 'meta' (dict).
+    Ein Ordner mit Teilen (Generate_Testset --workers) wird zu einem Datensatz zusammengesetzt."""
+    if os.path.isdir(path):
+        return _join_shards(path)
     with np.load(path, allow_pickle=False) as f:
         data = {k: f[k] for k in f.files}
     data["scenes"] = json.loads(str(data["scenes"]))
@@ -84,6 +87,29 @@ def load_dataset(path: str) -> dict:
     if "v0" not in data:                                     # Version 3: Fahrzeug steht an jeder Pose
         data["v0"] = np.zeros(len(data["length"]), dtype=np.float32)
         data["omega0"] = np.zeros(len(data["length"]), dtype=np.float32)
+    return data
+
+
+def _join_shards(folder: str) -> dict:
+    """Alle Teile eines Ordners hintereinander. Die laufenden Nummern werden durchgezählt."""
+    parts = [load_dataset(f) for f in dataset_files(folder)]
+    offset = {"scene_id": 0, "pair_id": 0, "episode_id": 0}
+    for d in parts:
+        n = {"scene_id": len(d["scenes"]), "pair_id": d["meta"]["n_pairs"], "episode_id": d["meta"]["n_episodes"]}
+        for k in offset:
+            d[k] = d[k] + offset[k]
+            offset[k] += n[k]
+    data = {k: np.concatenate([d[k] for d in parts]) for k in parts[0] if k not in ("scenes", "meta")}
+    data["scenes"] = [s for d in parts for s in d["scenes"]]
+    meta = dict(parts[0]["meta"])
+    for k, v in meta.items():
+        if k.startswith("n_") and isinstance(v, int):        # Zähler aller Teile addieren
+            meta[k] = sum(d["meta"].get(k, 0) for d in parts)
+    info = os.path.join(folder, "info.json")
+    if os.path.exists(info):                                 # Config des ganzen Datensatzes statt der des ersten Teils
+        with open(info, encoding="utf-8") as f:
+            meta["config"] = json.load(f)["config"]
+    data["meta"] = meta
     return data
 
 
@@ -107,8 +133,8 @@ def list_datasets(folder: str) -> list[str]:
 
 
 def newest_dataset(folder: str = "Test_Sets") -> str:
-    """Pfad des zuletzt erzeugten Datensatzes in folder."""
-    files = glob.glob(os.path.join(folder, "*.npz"))
+    """Pfad des zuletzt erzeugten Datensatzes in folder (Datei oder Ordner mit Teilen)."""
+    files = list_datasets(folder)
     if not files:
         raise SystemExit(f"Kein Datensatz in {folder}/ gefunden. Zuerst Generate_Testset.py ausführen.")
     return max(files, key=os.path.getmtime)

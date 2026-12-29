@@ -1,0 +1,119 @@
+{
+  "seed": 0,
+  "n_scenes": 100,
+  "car": {
+    "rechteck": true
+  },
+  "scene": {
+    "type": "parcours",
+    "params": {
+      "bounds": [
+        0.0,
+        7.0,
+        -3.5,
+        3.5
+      ],
+      "n_structures": [
+        1,
+        3
+      ],
+      "n_boxes": [
+        0,
+        3
+      ],
+      "u_width": [
+        1.1,
+        1.8
+      ],
+      "u_depth": [
+        1.0,
+        2.0
+      ],
+      "passage_width": [
+        0.9,
+        1.4
+      ],
+      "min_gap": 0.8,
+      "min_clearance": 0.55,
+      "trap_prob": 0.7,
+      "reachable_radius": 0.48
+    }
+  },
+  "pairs": {
+    "from_scene": true,
+    "per_scene": 1,
+    "min_dist": 0.0,
+    "min_clearance": 0.4
+  },
+  "rollout": {
+    "enabled": true,
+    "step": 0.4,
+    "max_steps": 30,
+    "perturb_prob": 0.3,
+    "perturb_lateral": 0.15,
+    "perturb_yaw_deg": 30.0,
+    "stop_prob": 0.15,
+    "use_speed": true,
+    "max_dev": 0.1,
+    "start_v": [
+      0.0,
+      0.5
+    ],
+    "memory": true,
+    "commit_ratio": 0.8,
+    "commit_update": true,
+    "stop_label": true,
+    "stall_window": 6,
+    "stall_max": 3,
+    "turn_prob": 0.5,
+    "label_blocked": true,
+    "turn_omega_prob": 0.5
+  },
+  "vehicle": {
+    "v_max": 1.43,
+    "a_max": 2.6,
+    "d_max": 3.4,
+    "omega_max": 1.0,
+    "a_lat_max": 1.0,
+    "alpha_max": 2.4,
+    "smoothing": 1.0,
+    "knot_spacing": 0.2
+  },
+  "solver": {
+    "type": "astar",
+    "params": {
+      "resolution": 0.1,
+      "max_paths": 5,
+      "min_path_distance": 0.5,
+      "max_length_ratio": 1.5,
+      "length_tau": 1.0,
+      "clearance_weight": 8.0,
+      "clearance_range": 0.8
+    }
+  },
+  "profiles": [
+    {
+      "name": "mittig"
+    }
+  ],
+  "sensors": [
+    {
+      "type": "lidar",
+      "params": {
+        "n_beams": 1450,
+        "max_range": 12.0,
+        "dropouts": true
+      }
+    }
+  ],
+  "trajectory": {
+    "n_points": 21,
+    "horizon": "local",
+    "spacing": 0.1,
+    "expert_sees": "scan",
+    "cut_at_visibility": true,
+    "merge_distance": 0.2,
+    "min_length": 0.3
+  },
+  "_comment": "Weicher Puffer: fest nur 5 cm (fahrzeug.py), darüber hinaus kostet Nähe zu Hindernissen bis 0,8 m (clearance_weight 3). sackgassen: 7 x 7 m, U-, L-Formen, Gänge, Engpässe aus Euro-Boxen. In 70 % der Szenen steht der Roboter in einer U-Form und schaut hinein, das Ziel liegt dahinter: wenden, herausfahren, außen herum. Zum Mischen mit kisten. Fahrzeug, Experte und Rechteckprüfung wie kisten."
+}

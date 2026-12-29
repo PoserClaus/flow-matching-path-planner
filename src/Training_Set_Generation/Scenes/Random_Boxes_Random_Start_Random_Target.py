@@ -5,14 +5,17 @@ Ablauf eines Versuchs (_sample_once):
     1. Start würfeln: Position im befahrbaren Bereich, beliebige Ausrichtung
     2. Ziel würfeln:  mit Mindestabstand zum Start
     3. Boxen würfeln: Anzahl, Größe, Drehung und Höhe zufällig,
-                      ohne Überlappung untereinander
+                      ohne Überlappung untereinander (außer mit allow_overlap)
 
 Zusätzliche Prüfung (is_valid):
     - Grundprüfung der Basisklasse (Start/Ziel frei und im Bereich)
     - Optional: Mindestens eine Box blockiert die direkte Linie Start -> Ziel,
       damit das Netz nicht hauptsächlich Geradeausfahren lernt.
 
-Ob die Szene wirklich lösbar ist, prüft später der Solver.
+    - Optional (reachable_radius > 0): Ein Kreis mit diesem Radius kommt vom Start
+      zum Ziel. Sonst können Boxen das Ziel einschließen.
+
+Ob die Szene wirklich lösbar ist, prüft sonst erst der Solver.
 """
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ class RandomBoxesRandomStartConfig(SceneConfig):
     low_box_prob: float = 0.0               # Anteil Boxen unterhalb der LiDAR-Ebene
     low_box_height: tuple = (0.05, 0.15)    # Höhe dieser niedrigen Boxen
     min_box_gap: float = 0.6                # Mindestlücke zwischen Boxen (≈ Fahrzeugbreite)
+    allow_overlap: bool = False             # True: Boxen dürfen sich überlappen und zu einem Hindernis verschmelzen
+                                            #       (min_box_gap gilt dann nicht)
     box_tries: int = 50                     # Versuche pro Box, einen freien Platz zu finden
 
     # Start und Ziel
@@ -45,6 +50,7 @@ class RandomBoxesRandomStartConfig(SceneConfig):
     # Interessante Szenen erzwingen
     require_blocking: bool = True           # direkte Linie Start->Ziel muss blockiert sein
     corridor_half_width: float = 0.3        # halbe Breite des Korridors (≈ Fahrzeugradius)
+    reachable_radius: float = 0.0           # > 0: Ziel muss für einen Kreis mit diesem Radius erreichbar sein (m)
 
 
 class RandomBoxesRandomStart(SceneGenerator):
@@ -105,6 +111,8 @@ class RandomBoxesRandomStart(SceneGenerator):
         for p in keep_free:
             if np.hypot(box[0] - p[0], box[1] - p[1]) < radius + self.cfg.min_clearance:
                 return False
+        if self.cfg.allow_overlap:
+            return True
         for other in boxes:
             r_other = 0.5 * np.hypot(other[3], other[4])
             if np.hypot(box[0] - other[0], box[1] - other[1]) < radius + r_other + self.cfg.min_box_gap:
@@ -116,6 +124,8 @@ class RandomBoxesRandomStart(SceneGenerator):
         if not super().is_valid(scene):
             return False
         if self.cfg.require_blocking and not self.line_blocked(scene):
+            return False
+        if self.cfg.reachable_radius > 0 and not self.goal_reachable(scene, self.cfg.reachable_radius):
             return False
         return True
 

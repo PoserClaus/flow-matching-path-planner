@@ -299,5 +299,30 @@ class SceneGenerator(ABC):
                 return False
         return True
 
+    def goal_reachable(self, scene: Scene, radius: float, res: float = 0.1) -> bool:
+        """True, wenn ein Kreis mit diesem Radius auf einem Raster vom Start zum Ziel kommt."""
+        xmin, xmax, ymin, ymax = scene.bounds
+        xs, ys = np.arange(xmin + res / 2, xmax, res), np.arange(ymin + res / 2, ymax, res)
+        gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        pts = np.stack([gx.ravel(), gy.ravel()], -1)
+        free = ((scene.clearance(pts) >= radius) & scene.in_bounds(pts, margin=radius)).reshape(gx.shape)
+
+        def near(pose):                                       # Zellen direkt um Start bzw. Ziel
+            return free & (np.hypot(gx - pose[0], gy - pose[1]) <= 1.5 * res)
+
+        reached, goal = near(scene.start), near(scene.goal)
+        while True:                                           # Fläche wachsen lassen, bis nichts mehr dazukommt
+            grown = reached.copy()
+            grown[1:] |= reached[:-1]
+            grown[:-1] |= reached[1:]
+            grown[:, 1:] |= reached[:, :-1]
+            grown[:, :-1] |= reached[:, 1:]
+            grown &= free
+            if (grown & goal).any():
+                return True
+            if (grown == reached).all():
+                return False
+            reached = grown
+
     def describe(self) -> dict:
         return {"class": type(self).__name__, "name": self.name, "params": asdict(self.cfg)}

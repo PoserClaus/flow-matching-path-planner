@@ -60,10 +60,13 @@ def config_form(base: dict) -> dict:
             "Seed", 0, 10**9, cfg["seed"],
             help="Startwert des Zufallsgenerators. Gleicher Seed + gleiche Config = exakt gleicher Datensatz. "
                  "Anderer Seed = andere Szenen.")
-        cfg["car"]["radius"] = st.number_input(
-            "Roboterradius (m)", 0.05, 2.0, float(cfg["car"]["radius"]), 0.05,
-            help="Der Roboter wird als Kreis modelliert. Der Solver hält den Robotermittelpunkt mindestens "
-                 "so weit (plus Sicherheitsabstand) von Hindernissen fern.")
+        if cfg["car"].get("rechteck"):
+            st.caption("Roboter als Rechteck, Maße und Puffer aus fahrzeug.py (car.rechteck in der Config).")
+        else:
+            cfg["car"]["radius"] = st.number_input(
+                "Roboterradius (m)", 0.05, 2.0, float(cfg["car"]["radius"]), 0.05,
+                help="Der Roboter wird als Kreis modelliert. Der Solver hält den Robotermittelpunkt mindestens "
+                     "so weit (plus Sicherheitsabstand) von Hindernissen fern.")
 
     with st.expander("Szene", expanded=True):
         cfg["scene"]["type"] = st.selectbox(

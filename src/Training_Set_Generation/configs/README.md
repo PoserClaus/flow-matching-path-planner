@@ -30,7 +30,7 @@ cd src/Training_Set_Generation
 
 python Generate_Testset.py --n-scenes 2                 # 1. quick test
 python Generate_Testset.py                              # 2. generate with configs/default.json
-python Dashboard_Testset.py                             # 3. overview of the newest dataset
+python Dashboard_Testset.py                             # 3. overview of the newest dataset (click a picture: next pose)
 python Plot_Testset.py                                  #    browse every pair (← → pair, ↑ ↓ scene)
 python Plot_Testset.py --pdf all.pdf                    #    or: all scenes as a scrollable PDF
 ```
@@ -66,12 +66,17 @@ Units: metres, radians. `[a, b]` = random value between a and b.
 |---|---|
 | `seed` | Random seed. Same seed = same dataset. |
 | `n_scenes` | Number of random scenes. |
-| `car.radius` | Robot size (modelled as a circle). |
+| `car.radius` | Robot size (modelled as a circle). Ignored with `car.rechteck`. |
+| `car.rechteck` | `true`: check paths with the robot rectangle, dimensions and buffer from `fahrzeug.py`. `{"puffer": 0.08}` overrides single values. A* plans with the inner circle (half the shorter side + buffer); if the stored part of a path hits an obstacle with the rectangle, A* plans again with more distance (up to the outer circle), then a smaller buffer is accepted (never contact), otherwise the path is dropped. A standing robot must also be able to turn on the spot into the path without contact; extra turned poses (`rollout.turn_prob`) only get headings where that works. Missing: circle only (all configs up to v3b). |
+| `rollout.commit_update` | `true`: with `commit_ratio`, keep only the side of the old route (left/right of an obstacle). If a new path passes on the same side, the new path is used, so the distance costs also apply while driving. Missing: the old route is kept as it is. |
 | `scene.type` | Scene generator. `"parcours"`: structures built from Euro boxes in a row (sometimes a thin board): bottleneck, corridor, U-shape (dead end), L-shape (corner), long row, plus single boxes. `"random_boxes_random_start"`: single boxes only. |
 | `scene.params.n_structures` | `parcours`: number of structures per scene. More parameters (passage width, wall lengths, board share, …) in `Scenes/Parcours.py`. |
+| `scene.params.trap_prob` | `parcours`: share of scenes that start inside a U-shape (dead end), looking into it, with the goal behind its back wall. Needs `pairs.from_scene`. |
 | `scene.params.bounds` | Drivable area `[xmin, xmax, ymin, ymax]` in m, walls are placed directly outside. Lab: about 5.4 × 5.5 m (L-shaped room, measured from the SLAM map in `data/`). |
 | `scene.params.n_boxes` | Number of (single) boxes per scene. |
 | `scene.params.box_length`, `box_width` | Box size range in m. Lab boxes are 0.60 × 0.40 m (Euro boxes), measured from the SLAM map in `data/`. |
+| `scene.params.allow_overlap` | `random_boxes_random_start`: boxes may overlap and merge into one obstacle. |
+| `scene.params.reachable_radius` | `random_boxes_random_start`, `parcours`: > 0: only scenes where a circle of this radius (m) gets from start to goal. |
 | `scene.params.require_blocking` | Keep `false` (has no effect on the dataset). |
 | `pairs.per_scene` | Drives (random start + goal) per scene. |
 | `pairs.min_dist` | Minimum distance between start and goal. |
@@ -92,7 +97,7 @@ Units: metres, radians. `[a, b]` = random value between a and b.
 | `solver.params.min_path_distance` | How far apart two paths must be to count as different. |
 | `solver.params.max_length_ratio` | Drop paths longer than this × the shortest. |
 | `solver.params.length_tau` | Without `profiles`: preference for short paths. Smaller = stronger preference. |
-| `solver.params.safety_margin` | Extra distance to obstacles (a profile can override it). |
+| `solver.params.safety_margin` | Extra distance to obstacles (a profile can override it). With `car.rechteck` the default is the buffer and smaller values are raised to it. |
 | `solver.params.clearance_weight`, `clearance_range` | Extra cost near obstacles (0 = off), usually set per profile. |
 | `sensors` | Sensors measured at each pose. Output: `obs/<type>`. |
 | `sensors[lidar].n_beams` | Number of LiDAR beams (real robot: 1450). |

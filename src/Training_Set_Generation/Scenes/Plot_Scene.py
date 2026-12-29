@@ -148,6 +148,19 @@ def _draw_pose(ax, pose, color, radius, label):
     label_pose(ax, x, y, label, color)
 
 
+def draw_footprint(ax, pose, fahrzeug, color, alpha: float = 1.0):
+    """Rechteck des Fahrzeugs an der Pose (x, y, yaw): Fläche = Roboter, gestrichelt = mit Puffer."""
+    x, y, yaw = pose
+    c, s = np.cos(yaw), np.sin(yaw)
+    signs = np.array([[1, 1], [-1, 1], [-1, -1], [1, -1]])
+    for half, style in (((fahrzeug.laenge / 2, fahrzeug.breite / 2), dict(facecolor=color, alpha=0.25 * alpha, lw=0)),
+                        ((fahrzeug.laenge / 2, fahrzeug.breite / 2), dict(fill=False, alpha=alpha, lw=0.9)),
+                        ((fahrzeug.halbe_laenge, fahrzeug.halbe_breite),
+                         dict(fill=False, alpha=alpha, lw=0.8, ls="--"))):
+        corners = signs * half @ np.array([[c, s], [-s, c]]) + [x, y]
+        ax.add_patch(Polygon(corners, closed=True, edgecolor=color, zorder=4, **style))
+
+
 def label_pose(ax, x, y, text, color):
     """Beschriftung (z. B. "Start", "Ziel") direkt unter einer Pose."""
     ax.annotate(text, (x, y), xytext=(0, -16), textcoords="offset points", ha="center", va="top",

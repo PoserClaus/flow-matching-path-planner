@@ -13,6 +13,10 @@ Eine Wand besteht aus Euro-Boxen, die mit der langen Seite aneinandergereiht sin
 ist sie stattdessen ein dünnes Brett. Die Lage jeder Struktur (Ort, Drehung, Maße) ist
 zufällig. Strukturen und Kisten halten min_gap Abstand zueinander, damit keine
 unbeabsichtigten Engstellen entstehen. Ob eine Fahraufgabe lösbar ist, prüft der Solver.
+
+Mit trap_prob > 0 beginnt dieser Anteil der Szenen in einer Sackgasse: Das Fahrzeug steht in
+einer U-Form und schaut hinein, das Ziel liegt hinter ihrer Rückwand. Es muss also wenden,
+herausfahren und außen herum (nur mit pairs.from_scene).
 """
 
 from __future__ import annotations
@@ -52,6 +56,10 @@ class ParcoursConfig(SceneConfig):
     min_gap: float = 0.75                     # Abstand zwischen Strukturen/Kisten (> Fahrzeugdurchmesser)
     wall_margin: float = 0.0                  # Abstand der Strukturen zur Raumwand (0 = dürfen anstoßen)
     place_tries: int = 60
+    # Sackgasse
+    trap_prob: float = 0.0                    # Anteil Szenen mit Start in einer U-Form und Ziel dahinter
+    trap_yaw_spread: float = 1.0              # rad, Blickrichtung am Start: in die U-Form hinein ± diesem Wert
+    reachable_radius: float = 0.0             # > 0: Ziel muss für einen Kreis mit diesem Radius erreichbar sein (m)
 
 
 class Parcours(SceneGenerator):
@@ -64,18 +72,54 @@ class Parcours(SceneGenerator):
         names = list(cfg.structure_weights)
         p = np.array([cfg.structure_weights[n] for n in names], dtype=float)
         p /= p.sum()
-        for _ in range(rng.integers(cfg.n_structures[0], cfg.n_structures[1], endpoint=True)):
+        trap = None                                           # (Mitte, Drehung) der U-Form, in der es losgeht
+        if cfg.trap_prob > 0 and rng.random() < cfg.trap_prob:
+            trap = self._place(rng, boxes, lambda: self._structure("u", rng))
+            if not trap:
+                return None
+        n_placed = 1 if trap else 0
+        for _ in range(rng.integers(cfg.n_structures[0], cfg.n_structures[1], endpoint=True) - n_placed):
             kind = names[rng.choice(len(names), p=p)]
             self._place(rng, boxes, lambda: self._structure(kind, rng))
         for _ in range(rng.integers(cfg.n_boxes[0], cfg.n_boxes[1], endpoint=True)):
             self._place(rng, boxes, lambda: [self._euro_box(rng, 0.0, 0.0, 0.0)])
 
         boxes_arr = np.array(boxes).reshape(-1, 6)
-        start = self._free_pose(rng, boxes_arr)
-        goal = self._free_pose(rng, boxes_arr)
+        if trap:
+            start, goal = self._trap_poses(rng, boxes_arr, *trap)
+        else:
+            start = self._free_pose(rng, boxes_arr)
+            goal = self._free_pose(rng, boxes_arr)
         if start is None or goal is None:
             return None
         return self.make_scene(boxes_arr, start, goal)
+
+    def is_valid(self, scene: Scene) -> bool:
+        r = self.cfg.reachable_radius
+        return super().is_valid(scene) and (r <= 0 or self.goal_reachable(scene, r))
+
+    def _trap_poses(self, rng, boxes: np.ndarray, centre: np.ndarray, yaw: float):
+        """Start in der U-Form (Öffnung bei lokal -y, Rückwand bei +y), Ziel hinter der Rückwand."""
+        cfg = self.cfg
+        c, s = np.cos(yaw), np.sin(yaw)
+        scene = Scene(boxes, np.zeros(3), np.zeros(3), cfg.bounds, walls=cfg.walls)
+        back = cfg.u_depth[1] / 2 + 2 * cfg.box_width[1]      # sicher hinter der Rückwand
+
+        def draw(x, y):
+            for _ in range(200):
+                q = np.array([rng.uniform(*x), rng.uniform(*y)])
+                p = centre + np.array([c * q[0] - s * q[1], s * q[0] + c * q[1]])
+                if scene.in_bounds(p, margin=cfg.min_clearance) and scene.clearance(p) >= cfg.min_clearance:
+                    return p
+            return None
+
+        start = draw((-cfg.u_width[1] / 2, cfg.u_width[1] / 2), (0.0, cfg.u_depth[1] / 2))
+        goal = draw((-1.5, 1.5), (back, back + 3.0))
+        if start is None or goal is None:
+            return None, None
+        look = yaw + np.pi / 2 + rng.uniform(-cfg.trap_yaw_spread, cfg.trap_yaw_spread)
+        look = (look + np.pi) % (2 * np.pi) - np.pi
+        return np.array([*start, look]), np.array([*goal, rng.uniform(-np.pi, np.pi)])
 
     # ── Strukturen im lokalen Frame (Ursprung = Mitte der Struktur) ──────────
     def _structure(self, kind: str, rng) -> list[np.ndarray]:
@@ -136,8 +180,9 @@ class Parcours(SceneGenerator):
                          rng.uniform(*cfg.box_height)])
 
     # ── Platzieren ──────────────────────────────────────────────────────────
-    def _place(self, rng, boxes: list, make) -> bool:
-        """Struktur mit zufälliger Lage einsetzen, wenn sie in den Raum passt und Abstand hält."""
+    def _place(self, rng, boxes: list, make):
+        """Struktur mit zufälliger Lage einsetzen, wenn sie in den Raum passt und Abstand hält.
+        Rückgabe: (Mitte, Drehung), None wenn kein Platz gefunden wurde."""
         cfg = self.cfg
         xmin, xmax, ymin, ymax = cfg.bounds
         existing = Scene(np.array(boxes).reshape(-1, 6), np.zeros(3), np.zeros(3), cfg.bounds, walls=False) \
@@ -145,7 +190,7 @@ class Parcours(SceneGenerator):
         for _ in range(cfg.place_tries):
             local = make()
             if not local:
-                return False
+                return None
             yaw = rng.uniform(-np.pi, np.pi)
             c, s = np.cos(yaw), np.sin(yaw)
             centre = rng.uniform([xmin, ymin], [xmax, ymax])
@@ -163,8 +208,8 @@ class Parcours(SceneGenerator):
             if existing is not None and existing.clearance(outline).min() < cfg.min_gap:
                 continue
             boxes.extend(placed)
-            return True
-        return False
+            return centre, yaw
+        return None
 
     def _free_pose(self, rng, boxes: np.ndarray):
         xmin, xmax, ymin, ymax = self.cfg.bounds

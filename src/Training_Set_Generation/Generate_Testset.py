@@ -28,6 +28,15 @@ Ablauf pro Szene:
        von einer seitlich versetzten und verdrehten Pose (lernt zurückzufinden).
        Die Fahrt selbst geht von der unversetzten Pose weiter.
 
+Rechteckprüfung (config["car"]["rechteck"], Maße und Puffer in fahrzeug.py): A* plant
+mit dem Innenkreis, danach muss der gespeicherte Teil des Wegs mit dem Rechteck frei
+sein (gegen die Hindernisse, die auch der Experte kennt). Sonst plant A* mit mehr
+Abstand neu, bis zum Außenkreis. Klappt auch das nicht, reicht ein kleinerer Puffer
+(TIGHT_BUFFERS), berühren darf der Roboter nie. Sonst wird der Weg verworfen.
+Steht das Fahrzeug, muss auch die Drehung auf der Stelle in die erste Fahrtrichtung
+ohne Berührung gehen. Gedrehte Extra-Posen (rollout.turn_prob) bekommen deshalb nur
+Richtungen, aus denen das möglich ist: viel Platz = jede, wenig Platz = nur manche.
+
 Keine Fahrbarkeitsprüfung. Das Format steht in Dataset_Format.py.
 
 Aufruf (aus dem Ordner Training_Set_Generation):
@@ -46,12 +55,13 @@ import copy
 import json
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
 from Car_Model import CarConfig, VehicleState, vehicle_to_world, world_to_vehicle, wrap_angle
 from Dataset_Format import save_dataset
+from fahrzeug import Fahrzeug, drehung_frei, freiraum, pfad_frei, rand_punkte
 from Scenes import SCENES
 from Scenes.Observed_Scene import ObservedScene
 from Sensors import SENSORS
@@ -91,6 +101,8 @@ ROLLOUT_DEFAULTS = {
     "memory": False,              # True: Trefferpunkte aller Scans der Fahrt bleiben Hindernisse (nur expert_sees=scan)
     "commit_ratio": 0.0,          # > 0: an der bisherigen Route festhalten, solange sie frei ist und keine neue
                                   #      Route kürzer als commit_ratio * Restlänge ist (z. B. 0.8). 0 = aus
+    "commit_update": False,       # True: nur die Seite der alten Route behalten (links/rechts am Hindernis vorbei).
+                                  #       Führt ein neuer Weg auf derselben Seite vorbei, gilt der neue
     "stop_label": False,          # True: findet der Experte keinen Weg, wird "stehen bleiben" gespeichert
                                   #       (alle Punkte (0, 0), end_reason = Stopp) und die Fahrt endet
     "stall_window": 0,            # > 0: Pendelfilter. Wird in den letzten stall_window Schritten mindestens
@@ -120,6 +132,10 @@ V_MOVING = 0.05                   # m/s, darüber gilt das Fahrzeug als fahrend
 # "weight" (optional, Default 1) = wie häufig dieses Profil vorkommt.
 PROFILE_KEYS_IGNORED = ("name", "weight")
 
+TURN_TRIES = 50                   # gedrehte Extra-Pose: so oft eine Richtung würfeln, aus der die Drehung frei ist
+TIGHT_BUFFERS = (0.5, 0.2)        # geht es mit vollem Puffer nirgends weiter: Anteile des Puffers, die dann reichen
+REPLAN_STEPS = 3                  # Rechteckprüfung nicht bestanden: so oft mit mehr Abstand neu planen
+
 
 def trajectory_config(config: dict) -> dict:
     tc = {**TRAJECTORY_DEFAULTS, **config.get("trajectory", {})}
@@ -139,11 +155,37 @@ def vehicle_config(config: dict) -> ProfileConfig:
 # ─────────────────────────────────────────────────────────────────────────────
 # Bausteine aus der Config
 # ─────────────────────────────────────────────────────────────────────────────
+def fahrzeug_config(config: dict) -> Fahrzeug | None:
+    """Rechteck des Fahrzeugs, None = nur Kreis (ältere Configs).
+    config["car"]["rechteck"]: true = Maße aus fahrzeug.py, oder {"puffer": 0.08, ...} zum Überschreiben."""
+    r = config.get("car", {}).get("rechteck")
+    if not r:
+        return None
+    return Fahrzeug(**(r if isinstance(r, dict) else {}))
+
+
+def car_config(config: dict) -> CarConfig:
+    """Fahrzeugkreis. Mit Rechteck = Innenkreis ohne Puffer; den Puffer bringt safety_margin."""
+    fz = fahrzeug_config(config)
+    if fz is not None:
+        return CarConfig(radius=fz.innenradius - fz.puffer)
+    return CarConfig(**{k: v for k, v in config.get("car", {}).items() if k != "rechteck"})
+
+
+def solver_params(config: dict) -> dict:
+    """Solver-Parameter; mit Rechteck ist der Sicherheitsabstand mindestens der Puffer."""
+    params = dict(config["solver"].get("params", {}))
+    fz = fahrzeug_config(config)
+    if fz is not None:
+        params["safety_margin"] = max(float(params.get("safety_margin", 0.0)), fz.puffer)
+    return params
+
+
 def build(config: dict):
     """Szenengenerator, Solver und Sensoren aus der Config erzeugen."""
-    car = CarConfig(**config.get("car", {}))
+    car = car_config(config)
     scene_gen = SCENES[config["scene"]["type"]](**config["scene"].get("params", {}))
-    solver = SOLVERS[config["solver"]["type"]](car, **config["solver"].get("params", {}))
+    solver = SOLVERS[config["solver"]["type"]](car, **solver_params(config))
     sensors = [SENSORS[s["type"]](**s.get("params", {})) for s in config["sensors"]]
     names = [s.name for s in sensors]
     if len(set(names)) != len(names):
@@ -161,6 +203,20 @@ class Plan:
     profile: int              # Index in config["profiles"], -1 ohne Profile
 
 
+def same_side(a: np.ndarray, b: np.ndarray, points: np.ndarray) -> bool:
+    """Führen zwei Wege mit gleichem Start und Ziel auf derselben Seite an allen Hindernissen vorbei?
+    Ja, wenn zwischen ihnen (im Polygon aus beiden Wegen) kein Hindernispunkt liegt."""
+    p = np.vstack([a, b[::-1]])
+    q = np.roll(p, -1, axis=0)
+    inside = np.zeros(len(points), dtype=bool)
+    for (x0, y0), (x1, y1) in zip(p, q):
+        if y0 == y1:
+            continue
+        cross = (y0 > points[:, 1]) != (y1 > points[:, 1])
+        inside ^= cross & (points[:, 0] < x0 + (points[:, 1] - y0) * (x1 - x0) / (y1 - y0))
+    return not inside.any()
+
+
 class Expert:
     """Plant von einer Pose zum Ziel.
 
@@ -168,30 +224,80 @@ class Expert:
     Mit Profilen: pro Profil ein Solver mit eigenen Parametern, je ein Weg
     (oder profile["max_paths"]). Kommt ein Profil mit seinem Sicherheitsabstand
     nicht aus der Startlage heraus, plant es mit dem Abstand, der dort noch geht.
+    Mit Rechteck: siehe _solve.
     """
 
     def __init__(self, config: dict, car: CarConfig):
         self.car = car
         self.solver_cls = SOLVERS[config["solver"]["type"]]
-        self.base = dict(config["solver"].get("params", {}))
+        self.base = solver_params(config)
+        self.fahrzeug = fahrzeug_config(config)
+        self.rejected = False       # hat die Rechteckprüfung beim letzten Aufruf Wege verworfen?
+        self.n_replanned = 0        # Wege erst mit mehr Abstand gefunden
+        self.n_tight = 0            # Wege nur mit verkleinertem Puffer frei
         self.default_solver = self.solver_cls(car, **self.base)
         self.profiles = list(config.get("profiles") or [])
         w = np.array([float(p.get("weight", 1.0)) for p in self.profiles])
         self.profile_weights = w / w.sum() if len(w) else w
         self.names = [p.get("name", f"Profil {k}") for k, p in enumerate(self.profiles)]
 
-    def solve(self, world, start: np.ndarray, goal: np.ndarray) -> list[Plan]:
-        if not self.profiles:
-            return [Plan(s.waypoints, s.length, s.weight, -1) for s in self.default_solver.solve(world, start, goal)]
+    def _solve(self, params: dict, world, start, goal, path_ok) -> list:
+        """Ein Solver-Lauf. Mit path_ok (Rechteckprüfung) bleiben nur Wege, die sie bestehen. Besteht
+        keiner, plant A* mit mehr Abstand neu, höchstens bis zum Außenkreis. Hilft auch das nicht, gilt
+        für die gefundenen Wege ein kleinerer Puffer (TIGHT_BUFFERS)."""
+        sols = self.solver_cls(self.car, **params).solve(world, start, goal)
+        if path_ok is None or not sols:
+            return sols
+        fz = self.fahrzeug
+        extra = np.linspace(0.0, fz.aussenradius - fz.innenradius, REPLAN_STEPS + 1)[1:]
 
+        def passing(sols, share=1.0):
+            ok = [s for s in sols if path_ok(s.waypoints, share)]
+            total = sum(s.weight for s in ok)
+            for s in ok:
+                s.weight /= total
+            return ok
+
+        tried = []
+        for k in range(REPLAN_STEPS + 1):
+            ok = passing(sols)
+            if ok:
+                self.n_replanned += k > 0
+                return ok
+            tried.append(sols)
+            if k < REPLAN_STEPS:
+                margin = params["safety_margin"] + float(extra[k])
+                sols = self.solver_cls(self.car, **{**params, "safety_margin": margin}).solve(world, start, goal)
+        for share in TIGHT_BUFFERS:
+            for sols in reversed(tried):                     # zuerst die Wege mit dem größten Abstand
+                ok = passing(sols, share)
+                if ok:
+                    self.n_tight += 1
+                    return ok
+        self.rejected = True
+        return []
+
+    def alternatives(self, world, start, goal, path_ok=None) -> list[Plan]:
+        """Mehrere verschiedene Wege per Strafkosten, ohne Fahrerprofil."""
+        self.rejected = False
+        return [Plan(s.waypoints, s.length, s.weight, -1) for s in self._solve(self.base, world, start, goal, path_ok)]
+
+    def solve(self, world, start: np.ndarray, goal: np.ndarray, path_ok=None) -> list[Plan]:
+        """path_ok(waypoints, share) -> bool (share = Anteil des Puffers): Prüfung mit dem Rechteck, None = nur Kreis."""
+        if not self.profiles:
+            return self.alternatives(world, start, goal, path_ok)
+
+        self.rejected = False
         tight = float(min(world.clearance(start[:2]), world.clearance(goal[:2]))) - self.car.radius - 0.01
         plans: list[Plan] = []
         for k, prof in enumerate(self.profiles):
             params = {**self.base, "max_paths": 1,
                       **{a: b for a, b in prof.items() if a not in PROFILE_KEYS_IGNORED}}
             margin = float(params.get("safety_margin", 0.05))
+            if self.fahrzeug is not None:
+                margin = max(margin, self.fahrzeug.puffer)
             for m in dict.fromkeys([margin, min(margin, max(tight, 0.0))]):   # erst normal, dann enger
-                sols = self.solver_cls(self.car, **{**params, "safety_margin": m}).solve(world, start, goal)
+                sols = self._solve({**params, "safety_margin": m}, world, start, goal, path_ok)
                 if sols:
                     plans += [Plan(s.waypoints, s.length, self.profile_weights[k] * s.weight, k) for s in sols]
                     break
@@ -231,14 +337,16 @@ def sample_pair(scene, rng, min_dist: float, min_clearance: float, max_tries: in
     return None
 
 
-def perturb_pose(pose: np.ndarray, scene, car: CarConfig, rc: dict, rng, tries: int = 20):
-    """Pose seitlich versetzen und verdrehen. None, wenn keine freie Lage gefunden."""
+def perturb_pose(pose: np.ndarray, scene, car: CarConfig, rc: dict, rng, tries: int = 20, pose_ok=None):
+    """Pose seitlich versetzen und verdrehen. None, wenn keine freie Lage gefunden.
+    pose_ok(pose) -> bool: zusätzliche Prüfung mit dem Rechteck."""
     normal = np.array([-np.sin(pose[2]), np.cos(pose[2])])
     for _ in range(tries):
         p = pose[:2] + rng.uniform(-rc["perturb_lateral"], rc["perturb_lateral"]) * normal
         if scene.clearance(p) >= car.radius + 0.05 and scene.in_bounds(p, margin=car.radius):
             yaw = wrap_angle(pose[2] + np.deg2rad(rng.uniform(-rc["perturb_yaw_deg"], rc["perturb_yaw_deg"])))
-            return np.array([*p, yaw])
+            if pose_ok is None or pose_ok([*p, yaw]):
+                return np.array([*p, yaw])
     return None
 
 
@@ -254,6 +362,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     """on_scene(i, n): optional, wird nach jeder Szene aufgerufen (Fortschrittsanzeige der App)."""
     car, scene_gen, _, sensors = build(config)
     expert = Expert(config, car)
+    fahrzeug = expert.fahrzeug                               # None = nur Kreis
     rng = np.random.default_rng(config["seed"])
     pairs_cfg = config["pairs"]
     tc = trajectory_config(config)
@@ -271,7 +380,8 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     obs = {s.name: [] for s in sensors}
     stats = {"merged": 0, "too_short": 0, "failed": 0, "pairs": 0, "infeasible_paths": 0, "forced_stops": 0,
              "continued_on_alternative": 0, "slowed_down": 0, "labeled_blocked": 0,
-             "committed": 0, "stops": 0, "stalled": 0, "stalled_dropped": 0}
+             "committed": 0, "commit_updated": 0, "stops": 0, "stalled": 0, "stalled_dropped": 0,
+             "rect_rejected": 0, "rect_contact": 0}
     scenes = []
     episode_id = 0
     n_stuck = 0
@@ -291,6 +401,57 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         fine = resample_polyline(route, spacing=0.05)
         k = int(np.argmin(np.linalg.norm(fine - pose[:2], axis=1)))
         return np.vstack([pose[:2], fine[k + 1:]]) if k + 1 < len(fine) else np.vstack([pose[:2], fine[-1:]])
+
+    def cut_path(waypoints, observed):
+        """Gespeicherter Teil des Wegs: Punkte [n_points, 2], Maske, Länge, Endgrund."""
+        if tc["horizon"] == "full":
+            return (resample_polyline(waypoints, n=n_points), np.ones(n_points, dtype=bool),
+                    float(np.linalg.norm(np.diff(waypoints, axis=0), axis=1).sum()), END_GOAL)
+        s_vis = visibility_cut(waypoints, observed, car.radius) if tc["cut_at_visibility"] else None
+        return cut_and_sample(waypoints, n_points, tc["spacing"], s_vis)
+
+    def can_continue(waypoints, pose, observed, v0):
+        """Ist der gespeicherte Teil des Wegs aus der Fahrt mit v0 heraus fahrbar?"""
+        pts, mask, _, _ = cut_path(waypoints, observed)
+        return start_feasible(world_to_vehicle(pts[mask], pose), vcfg, v0, rc["max_dev"])[0]
+
+    def rect_check(world, pose, observed, obstacles, standing):
+        """Prüfung path_ok(waypoints, Anteil des Puffers) für den gespeicherten Teil des Wegs. Steht das Fahrzeug schon
+        näher als der Puffer an einem Hindernis, gilt der Puffer, der dort noch da ist: die Lage am Start
+        kann der Weg nicht ändern. Berühren darf es nie.
+        standing: Das Fahrzeug steht und dreht sich erst in die Fahrtrichtung, auch das muss frei sein."""
+        pts = world.points if world is observed else obstacles
+        here = freiraum(fahrzeug, pose, pts)
+
+        def path_ok(waypoints, share=1.0):
+            cut, mask, _, _ = cut_path(waypoints, observed)
+            path = cut[mask]
+            ahead = np.flatnonzero(np.linalg.norm(path - path[0], axis=1) >= 0.04)
+            if len(ahead) == 0:
+                return True                                  # kein Weg, der gespeichert wird (zu kurz)
+            d = path[ahead[0]] - path[0]
+            heading = float(np.arctan2(d[1], d[0]))
+            if standing and not drehung_frei(fahrzeug, pose, heading, obstacles):
+                return False
+            start = min(here, freiraum(fahrzeug, [*path[0], heading], pts))
+            if start < 0:
+                return False
+            return pfad_frei(replace(fahrzeug, puffer=min(share * fahrzeug.puffer, max(start - 1e-6, 0.0))), path, pts)
+        return path_ok
+
+    def free_turn_yaw(pose, cands, obstacles):
+        """Zufällige Richtung (360°), aus der sich das Fahrzeug an der Pose in die Richtung des Wegs drehen
+        kann, ohne anzustoßen. None, wenn keine gefunden."""
+        points = max(cands, key=lambda c: c.weight).points
+        ahead = np.flatnonzero(np.linalg.norm(points, axis=1) >= 0.04)
+        for _ in range(TURN_TRIES):
+            yaw = rng.uniform(-np.pi, np.pi)
+            if fahrzeug is None or len(ahead) == 0:
+                return yaw
+            x, y = points[ahead[0]]
+            if drehung_frei(fahrzeug, [*pose[:2], yaw], pose[2] + np.arctan2(y, x), obstacles):
+                return yaw
+        return None
 
     def store_stop(scene, scene_id, pose, goal, step, perturbed):
         """Kein Weg: "stehen bleiben" speichern (alle Punkte auf (0, 0), nur der erste gilt)."""
@@ -317,25 +478,42 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         kein Weg aus v0 heraus fahrbar ist (v_ok = Geschwindigkeit, bei der einer ginge, 0 = erst anhalten);
         "stop" wenn es keinen Weg gibt und rollout.stop_label "stehen bleiben" gespeichert hat;
         None wenn es keinen Weg gibt."""
+        if fahrzeug is not None and freiraum(fahrzeug, pose, obstacles) < 0:
+            stats["rect_contact"] += 1                       # so kann der Roboter nicht stehen
+            stats["failed"] += 1
+            return None
         observed = ObservedScene.from_lidar(scene, lidar, pose) if needs_scan else None
         if mem is not None and observed is not None:
             seen = observed.remember(mem["points"])
             if not perturbed:                       # nur tatsächlich angefahrene Posen erweitern das Gedächtnis
                 mem["points"] = seen
         world = observed if tc["expert_sees"] == "scan" else scene
-        plans = expert.solve(world, pose, goal)
+        path_ok = rect_check(world, pose, observed, obstacles, v0 <= V_MOVING) if fahrzeug is not None else None
+        plans = expert.solve(world, pose, goal, path_ok)
+        rejected = expert.rejected and not plans
         if prev is not None and rc["commit_ratio"] > 0:
             rest = route_remainder(prev[0], pose)
             rest_len = float(np.linalg.norm(np.diff(rest, axis=0), axis=1).sum())
             fine = resample_polyline(rest, spacing=0.05) if len(rest) > 1 else rest
             free = (np.min(world.clearance(fine)) >= car.radius + 0.03) and bool(np.all(world.in_bounds(fine, car.radius)))
+            free = free and (path_ok is None or path_ok(rest))
             if free and rest_len > 0.1 and (not plans or min(p.length for p in plans) >= rc["commit_ratio"] * rest_len):
-                plans = [Plan(rest, rest_len, 1.0, prev[1])]
-                stats["committed"] += 1
+                new = None
+                if rc["commit_update"]:                      # alte Seite, aber neu geplant (hält besser Abstand)
+                    known = observed.points if observed is not None else rand_punkte(scene.box_corners())
+                    new = next((p for p in plans if same_side(rest, p.waypoints, known)
+                                and (v0 <= V_MOVING or can_continue(p.waypoints, pose, observed, v0))), None)
+                plans = [replace(new, weight=1.0) if new is not None else Plan(rest, rest_len, 1.0, prev[1])]
+                stats["committed"] += new is None
+                stats["commit_updated"] += new is not None
         moving = v0 > V_MOVING
         if not plans:
             if moving and rc["stop_label"]:
                 return ("blocked", 0.0)                  # erst anhalten, dann "stehen bleiben"
+            if rejected:                                 # Weg vorhanden, aber zu eng fürs Rechteck: kein Label
+                stats["rect_rejected"] += 1
+                stats["failed"] += 1
+                return None
             if rc["stop_label"]:
                 store_stop(scene, scene_id, pose, goal, step, perturbed)
                 return "stop"
@@ -346,15 +524,8 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             """Wege kürzen/abtasten; zu kurze und (beim Fahren) nicht fahrbare verwerfen."""
             trajs, masks, cut_lengths, reasons = [], [], [], []
             for pl in plans:
-                if tc["horizon"] == "full":
-                    trajs.append(resample_polyline(pl.waypoints, n=n_points))
-                    masks.append(np.ones(n_points, dtype=bool))
-                    cut_lengths.append(pl.length)
-                    reasons.append(END_GOAL)
-                else:
-                    s_vis = visibility_cut(pl.waypoints, observed, car.radius) if tc["cut_at_visibility"] else None
-                    pts, mask, s_cut, reason = cut_and_sample(pl.waypoints, n_points, tc["spacing"], s_vis)
-                    trajs.append(pts); masks.append(mask); cut_lengths.append(s_cut); reasons.append(reason)
+                pts, mask, s_cut, reason = cut_path(pl.waypoints, observed)
+                trajs.append(pts); masks.append(mask); cut_lengths.append(s_cut); reasons.append(reason)
             keep = [k for k in range(len(plans)) if cut_lengths[k] >= min(tc["min_length"], plans[k].length)]
             n_short = len(plans) - len(keep)
             n_bad, v_ok, slow = 0, 0.0, []
@@ -375,7 +546,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             # Kein Profilweg setzt die Fahrt fort (die kürzesten Wege liegen jetzt z. B. auf der anderen
             # Seite einer Kiste). Dann Alternativen suchen: weiterfahren, wenn es einen fahrbaren Weg
             # gibt, der höchstens max_length_ratio länger ist. Sonst anhalten.
-            alt = [Plan(s.waypoints, s.length, s.weight, -1) for s in expert.default_solver.solve(world, pose, goal)]
+            alt = expert.alternatives(world, pose, goal, path_ok)
             res = prepare(alt)
             if not res[4]:
                 blocked = ("blocked", max(v_ok, res[7]))   # höchste Geschwindigkeit, bei der ein Weg ginge
@@ -445,6 +616,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
             continue
         scene_id = len(scenes)
         scenes.append(scene.to_dict())
+        obstacles = rand_punkte(scene.box_corners()) if fahrzeug is not None else None
         n_before = len(samples["weight"])
 
         from_scene = bool(pairs_cfg.get("from_scene", False))   # Start und Ziel gibt die Szene vor
@@ -502,14 +674,16 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
                 cands = res
 
                 if rc["enabled"] and rc["perturb_prob"] > 0 and rng.random() < rc["perturb_prob"]:
-                    p2 = perturb_pose(pose, scene, car, rc, rng)
+                    p2 = perturb_pose(pose, scene, car, rc, rng, pose_ok=None if fahrzeug is None else
+                                      lambda p: freiraum(fahrzeug, p, obstacles) >= 0)
                     if p2 is not None:
                         add_pair(scene, scene_id, p2, goal, step, True, v0, w0, mem, prev)
                 if rc["enabled"] and rc["turn_prob"] > 0 and rng.random() < rc["turn_prob"]:
-                    p3 = np.array([*pose[:2], rng.uniform(-np.pi, np.pi)])
-                    w3 = (float(rng.uniform(-vcfg.omega_max, vcfg.omega_max))
-                          if rng.random() < rc["turn_omega_prob"] else 0.0)
-                    add_pair(scene, scene_id, p3, goal, step, True, 0.0, w3, mem, prev)
+                    yaw3 = free_turn_yaw(pose, cands, obstacles)
+                    if yaw3 is not None:
+                        w3 = (float(rng.uniform(-vcfg.omega_max, vcfg.omega_max))
+                              if rng.random() < rc["turn_omega_prob"] else 0.0)
+                        add_pair(scene, scene_id, np.array([*pose[:2], yaw3]), goal, step, True, 0.0, w3, mem, prev)
                 if not rc["enabled"]:
                     break
 
@@ -589,6 +763,7 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
     meta = {
         "config": config,
         "car": car.__dict__,
+        "fahrzeug": asdict(fahrzeug) if fahrzeug is not None else None,   # Rechteck und Puffer, None = nur Kreis
         "scene_generator": scene_gen.describe(),
         "solver": expert.default_solver.describe(),
         "profiles": expert.names,
@@ -608,9 +783,14 @@ def generate(config: dict, verbose: bool = True, on_scene=None):
         "n_slowed_down": stats["slowed_down"],
         "n_labeled_blocked": stats["labeled_blocked"],
         "n_committed": stats["committed"],
+        "n_commit_updated": stats["commit_updated"],         # alte Seite behalten, Weg neu geplant
         "n_stop_labels": stats["stops"],
         "n_episodes_stalled": stats["stalled"],
         "n_samples_stalled_dropped": stats["stalled_dropped"],
+        "n_rect_replanned": expert.n_replanned,              # Weg erst mit mehr Abstand frei
+        "n_rect_tight": expert.n_tight,                      # Weg nur mit verkleinertem Puffer frei
+        "n_rect_rejected": stats["rect_rejected"],           # Posen ohne Weg, der die Rechteckprüfung besteht
+        "n_rect_contact": stats["rect_contact"],             # Posen verworfen: Roboter berührt ein Hindernis
     }
     return arrays, scenes, meta
 
@@ -727,5 +907,9 @@ if __name__ == "__main__":
     print(f"\nGespeichert: {out}")
     print(f"  {len(scenes)} Szenen, {meta['n_episodes']} Fahrten ({meta['n_episodes_stuck']} abgebrochen), "
           f"{meta['n_pairs']} Posen ({meta['n_pairs_failed']} ohne Lösung), {n} Samples")
+    if meta["fahrzeug"]:
+        print(f"  Rechteckprüfung: {meta['n_rect_replanned']} Wege mit mehr Abstand neu geplant, "
+              f"{meta['n_rect_rejected']} Posen ohne freien Weg verworfen, "
+              f"{meta['n_rect_contact']} Posen mit Berührung verworfen")
     for k, v in arrays.items():
         print(f"  {k:12s} {str(v.shape):16s} {v.dtype}")
